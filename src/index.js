@@ -1,5 +1,6 @@
 // ============================================================
 // StudentNija AI Proxy v13.0 – Extended Fallbacks + JSON Reasoning
+// v15 Postproxy extension: tenant-scoped Facebook Page placements and publish routing.
 // ============================================================
 
 const corsHeaders = {
@@ -101,7 +102,7 @@ export default {
       return jsonResponse({
         success: true,
         service: 'StudentNija AI Proxy',
-        version: '14.0-postproxy',
+        version: '15.0-postproxy-facebook-pages',
         status: 'online',
         timestamp: new Date().toISOString(),
         capabilities: {
@@ -991,6 +992,11 @@ async function postproxyProfiles(tenant) {
   return Array.isArray(result.data) ? result.data : (Array.isArray(result.profiles) ? result.profiles : []);
 }
 
+async function postproxyProfilePlacements(tenant, profileId) {
+  const result = await postproxyFetch(tenant.scopedKey, '/api/profiles/' + encodeURIComponent(profileId) + '/placements');
+  return Array.isArray(result.data) ? result.data : (Array.isArray(result.placements) ? result.placements : []);
+}
+
 async function handlePostproxyRoute(request, env, url, device) {
   const path = url.pathname;
   let body = {};
@@ -1010,8 +1016,30 @@ async function handlePostproxyRoute(request, env, url, device) {
       return jsonResponse({ success: true, profiles: profiles.map(p => ({
         id: p.id, platform: p.platform, username: p.username || null,
         name: p.name || p.display_name || null, avatar_url: p.avatar_url || p.profile_picture_url || null,
-        status: p.status || 'active', profile_group_id: p.profile_group_id || tenant.groupId,
+        status: p.status || 'active', placements_sync_status: p.placements_sync_status || null, profile_group_id: p.profile_group_id || tenant.groupId,
       })) });
+    }
+
+
+    if (path === '/social/postproxy/placements' && request.method === 'GET') {
+      const profileId = String(url.searchParams.get('profile_id') || '');
+      if (!profileId) return errorResponse('Choose a connected social account first.', 400);
+      const profiles = await postproxyProfiles(tenant);
+      const profile = profiles.find(p => String(p.id) === profileId);
+      if (!profile) return errorResponse('That social account is not connected to this customer.', 404);
+      if (String(profile.platform || '').toLowerCase() !== 'facebook') return errorResponse('Page selection is only available for Facebook accounts.', 400);
+      const placements = await postproxyProfilePlacements(tenant, profileId);
+      return jsonResponse({
+        success: true,
+        profileId,
+        platform: 'facebook',
+        syncStatus: profile.placements_sync_status || null,
+        placements: placements.filter(p => p && p.id).map(p => ({
+          id: String(p.id),
+          name: String(p.name || 'Facebook Page'),
+          avatar_url: p.avatar_url || null
+        }))
+      });
     }
 
     if (path === '/social/postproxy/connect' && request.method === 'POST') {
@@ -1040,6 +1068,7 @@ async function handlePostproxyRoute(request, env, url, device) {
     if (path === '/social/postproxy/publish' && request.method === 'POST') {
       const text = String(body.text || '').trim();
       const profileIds = Array.isArray(body.profileIds) ? body.profileIds.map(String).filter(Boolean) : [];
+      const facebookPageIds = body.facebookPageIds && typeof body.facebookPageIds === 'object' && !Array.isArray(body.facebookPageIds) ? body.facebookPageIds : {};
       const mediaUrl = String(body.mediaUrl || '').trim();
       const scheduledAt = String(body.scheduledAt || '').trim();
       if (!text && !mediaUrl) return errorResponse('Add post text or a media URL.', 400);
@@ -1047,9 +1076,28 @@ async function handlePostproxyRoute(request, env, url, device) {
       const profiles = await postproxyProfiles(tenant);
       const allowed = new Set(profiles.map(p => String(p.id)));
       if (profileIds.some(id => !allowed.has(id))) return errorResponse('One or more selected accounts are not connected to this customer.', 403);
-      const platforms = profileIds.map(id => profiles.find(p => String(p.id) === id)).filter(Boolean).map(p => p.platform);
+      const selectedProfiles = profileIds.map(id => profiles.find(p => String(p.id) === id)).filter(Boolean);
+      const platforms = selectedProfiles.map(p => String(p.platform || '').toLowerCase());
       if (platforms.some(p => ['instagram','tiktok','youtube'].includes(p)) && !mediaUrl) {
         return errorResponse('Instagram, TikTok and YouTube posts require a public image or video URL.', 400);
+      }
+      const facebookProfiles = selectedProfiles.filter(p => String(p.platform || '').toLowerCase() === 'facebook');
+      if (facebookProfiles.length > 1) return errorResponse('Select one Facebook connection per post. You can choose its destination Page below the account.', 400);
+      const platformOptions = {};
+      if (facebookProfiles.length) {
+        const facebookProfile = facebookProfiles[0];
+        const pageId = String(facebookPageIds[facebookProfile.id] || '').trim();
+        if (!pageId) return errorResponse('Choose a Facebook Page before publishing.', 400);
+        const placements = await postproxyProfilePlacements(tenant, facebookProfile.id);
+        if (!placements.length) {
+          if (facebookProfile.placements_sync_status === 'syncing') return errorResponse('Your Facebook Pages are still syncing in Postproxy. Tap Refresh in the app and try again shortly.', 409);
+          if (facebookProfile.placements_sync_status === 'failed') return errorResponse('Postproxy could not sync your Facebook Pages. Reconnect Facebook in Accounts, then refresh the Page list.', 409);
+          return errorResponse('No Facebook Pages are available for this connection. Confirm the Facebook login manages a Page and has Page access.', 409);
+        }
+        if (!placements.some(p => String(p && p.id || '') === pageId)) {
+          return errorResponse('The selected Facebook Page is no longer available. Refresh the Page list and select it again.', 409);
+        }
+        platformOptions.facebook = { page_id: pageId };
       }
       const post = { body: text };
       if (scheduledAt) {
@@ -1059,6 +1107,7 @@ async function handlePostproxyRoute(request, env, url, device) {
       }
       const payload = { post, profiles: profileIds, profile_group_id: tenant.groupId };
       if (mediaUrl) payload.media = [mediaUrl];
+      if (Object.keys(platformOptions).length) payload.platforms = platformOptions;
       const result = await postproxyFetch(tenant.scopedKey, '/api/posts', { method: 'POST', body: payload });
       return jsonResponse({ success: true, post: result });
     }
