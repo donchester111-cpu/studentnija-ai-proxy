@@ -937,11 +937,13 @@ async function postproxyFetch(token, path, options = {}) {
   const headers = new Headers(options.headers || {});
   headers.set('Authorization', 'Bearer ' + token);
   headers.set('Accept', 'application/json');
-  if (options.body !== undefined) headers.set('Content-Type', 'application/json');
+  const isMultipart = options.body !== undefined && typeof FormData !== 'undefined' && options.body instanceof FormData;
+  if (isMultipart) headers.delete('Content-Type');
+  else if (options.body !== undefined) headers.set('Content-Type', 'application/json');
   const response = await fetch(POSTPROXY_BASE + path, {
     method: options.method || 'GET',
     headers,
-    body: options.body === undefined ? undefined : JSON.stringify(options.body),
+    body: options.body === undefined ? undefined : (isMultipart ? options.body : JSON.stringify(options.body)),
   });
   const raw = await response.text();
   let data = {};
@@ -1001,8 +1003,21 @@ async function postproxyProfilePlacements(tenant, profileId) {
 async function handlePostproxyRoute(request, env, url, device) {
   const path = url.pathname;
   let body = {};
+  let uploadFiles = [];
   if (request.method === 'POST') {
-    try { body = await request.json(); } catch { return errorResponse('Invalid JSON body.', 400); }
+    const incomingType = String(request.headers.get('Content-Type') || '').toLowerCase();
+    if (incomingType.includes('multipart/form-data')) {
+      if (path !== '/social/postproxy/publish') return errorResponse('Multipart uploads are only supported for post publishing.', 415);
+      try {
+        const incomingForm = await request.formData();
+        const rawPayload = incomingForm.get('payload');
+        if (typeof rawPayload !== 'string') return errorResponse('Media upload metadata is missing.', 400);
+        body = JSON.parse(rawPayload);
+        uploadFiles = incomingForm.getAll('mediaFiles').filter(file => file && typeof file.arrayBuffer === 'function' && Number(file.size) > 0);
+      } catch { return errorResponse('Invalid multipart media upload.', 400); }
+    } else {
+      try { body = await request.json(); } catch { return errorResponse('Invalid JSON body.', 400); }
+    }
   }
   try {
     if (path === '/social/postproxy/bootstrap' && request.method === 'POST') {
@@ -1087,10 +1102,29 @@ async function handlePostproxyRoute(request, env, url, device) {
       const mediaUrls = Array.isArray(body.mediaUrls) ? body.mediaUrls.map(x => String(x || '').trim()).filter(Boolean) : (String(body.mediaUrl || '').trim() ? [String(body.mediaUrl).trim()] : []);
       const threadLines = Array.isArray(body.thread) ? body.thread.map(x => String(x || '').trim()).filter(Boolean) : [];
       const scheduledAt = String(body.scheduledAt || '').trim();
+      const allowedMediaTypes = new Set(['image/jpeg','image/png','image/gif','image/webp','video/mp4','video/quicktime','video/webm','video/x-m4v']);
+      const mimeByExtension = {jpg:'image/jpeg',jpeg:'image/jpeg',png:'image/png',gif:'image/gif',webp:'image/webp',mp4:'video/mp4',mov:'video/quicktime',m4v:'video/x-m4v',webm:'video/webm'};
+      const MAX_MEDIA_FILE = 50 * 1024 * 1024;
+      const MAX_MEDIA_TOTAL = 70 * 1024 * 1024;
+      if (uploadFiles.length > 35) return errorResponse('You can attach up to 35 media files in one post.', 400);
+      let uploadedBytes = 0;
+      try { uploadFiles = uploadFiles.map(file => {
+        let mime = String(file.type || '').toLowerCase();
+        if (!allowedMediaTypes.has(mime)) {
+          const extension = String(file.name || '').toLowerCase().split('.').pop();
+          mime = mimeByExtension[extension] || mime;
+        }
+        if (!allowedMediaTypes.has(mime)) throw new Error('Unsupported media type for ' + String(file.name || 'selected file') + '.');
+        if (Number(file.size) > MAX_MEDIA_FILE) throw new Error(String(file.name || 'A selected file') + ' exceeds the 50 MB per-file limit.');
+        uploadedBytes += Number(file.size) || 0;
+        return file.type === mime ? file : new File([file], String(file.name || 'upload'), { type: mime, lastModified: file.lastModified || Date.now() });
+      }); } catch (mediaValidationError) { return errorResponse(String(mediaValidationError.message || mediaValidationError), 400); }
+      if (uploadedBytes > MAX_MEDIA_TOTAL) return errorResponse('Selected local media exceeds the 70 MB total upload limit.', 413);
+      const mediaCount = mediaUrls.length + uploadFiles.length;
+      const mediaKinds = mediaUrls.map(raw => { try { const path = new URL(raw).pathname.toLowerCase(); if (/\.(mp4|mov|avi|m4v|webm)$/.test(path)) return 'video'; if (/\.(jpe?g|png|gif|webp)$/.test(path)) return 'image'; if (/\.(pdf|docx?|pptx?)$/.test(path)) return 'document'; return 'unknown'; } catch { return 'unknown'; } }).concat(uploadFiles.map(file => String(file.type || '').toLowerCase().indexOf('video/') === 0 ? 'video' : 'image'));
       if (!profileIds.length) return errorResponse('Select at least one connected social account.', 400);
-      if (!text && !mediaUrls.length && !(settings[profileIds[0]] && settings[profileIds[0]].format === 'photo')) return errorResponse('Add post text or media first.', 400);
-      if (mediaUrls.length > 35) return errorResponse('You can attach up to 35 media URLs in one post.', 400);
-      const mediaKinds = mediaUrls.map(raw => { try { const path = new URL(raw).pathname.toLowerCase(); if (/\.(mp4|mov|avi|m4v|webm)$/.test(path)) return 'video'; if (/\.(jpe?g|png|gif|webp)$/.test(path)) return 'image'; if (/\.(pdf|docx?|pptx?)$/.test(path)) return 'document'; return 'unknown'; } catch { return 'unknown'; } });
+      if (!text && !mediaCount && !(settings[profileIds[0]] && settings[profileIds[0]].format === 'photo')) return errorResponse('Add post text or media first.', 400);
+      if (mediaCount > 35) return errorResponse('You can attach up to 35 media items in one post.', 400);
       for (const mediaUrl of mediaUrls) {
         let u; try { u = new URL(mediaUrl); } catch { return errorResponse('One or more media links are not valid URLs.', 400); }
         if (u.protocol !== 'https:' || !u.hostname || ['localhost','127.0.0.1'].includes(u.hostname)) return errorResponse('Media links must be public HTTPS URLs.', 400);
@@ -1112,11 +1146,11 @@ async function handlePostproxyRoute(request, env, url, device) {
         const len = Array.from(text).length;
         if (text && limits[platform] && len > ((platform === 'facebook' && format === 'reel') ? 2200 : limits[platform])) return errorResponse('Your ' + platform + ' text exceeds the documented character limit (' + limits[platform] + ').', 400);
         const maxMedia = { facebook:10, instagram:10, tiktok:format === 'image' ? 35 : 1, linkedin:20, youtube:1, twitter:4, threads:20, pinterest:1, bluesky:4, telegram:10, google_business:1 }[platform];
-        if (mediaUrls.length > maxMedia) return errorResponse('Too many media URLs for ' + platform + '. Maximum for this format: ' + maxMedia + '.', 400);
-        if (['instagram','tiktok','youtube','pinterest'].includes(platform) && !mediaUrls.length) return errorResponse(platform + ' requires media. Add public media URLs before publishing.', 400);
-        if (platform === 'facebook' && ['reel','story'].includes(format) && !mediaUrls.length) return errorResponse('Facebook Reels and Stories require media.', 400);
-        if (platform === 'google_business' && format === 'photo' && !mediaUrls.length) return errorResponse('Google Business gallery photos require one image URL.', 400);
-        if (platform === 'youtube' && mediaUrls.length !== 1) return errorResponse('YouTube requires exactly one video URL.', 400);
+        if (mediaCount > maxMedia) return errorResponse('Too many media items for ' + platform + '. Maximum for this format: ' + maxMedia + '.', 400);
+        if (['instagram','tiktok','youtube','pinterest'].includes(platform) && !mediaCount) return errorResponse(platform + ' requires media. Add public media URLs before publishing.', 400);
+        if (platform === 'facebook' && ['reel','story'].includes(format) && !mediaCount) return errorResponse('Facebook Reels and Stories require media.', 400);
+        if (platform === 'google_business' && format === 'photo' && !mediaCount) return errorResponse('Google Business gallery photos require one image URL.', 400);
+        if (platform === 'youtube' && mediaCount !== 1) return errorResponse('YouTube requires exactly one video URL.', 400);
         if (platform === 'youtube' && mediaKinds[0] === 'image') return errorResponse('YouTube requires a video URL, not an image URL.', 400);
         if (platform === 'facebook' && format === 'reel' && mediaKinds[0] === 'image') return errorResponse('Facebook Reels require a video URL.', 400);
         if (platform === 'facebook' && format === 'story' && mediaKinds[0] === 'document') return errorResponse('Facebook Stories support image or video media, not documents.', 400);
@@ -1127,22 +1161,22 @@ async function handlePostproxyRoute(request, env, url, device) {
         if (platform === 'tiktok' && format === 'image' && mediaKinds.some(k => k === 'video' || k === 'document')) return errorResponse('TikTok photo mode accepts image URLs only.', 400);
         if (platform === 'google_business' && mediaKinds.some(k => k === 'video' || k === 'document')) return errorResponse('Google Business local posts accept image media only; video is not supported.', 400);
         if (platform === 'youtube' && !String(opts.title || '').trim()) return errorResponse('YouTube requires a video title.', 400);
-        if (platform === 'pinterest' && mediaUrls.length !== 1) return errorResponse('Pinterest Pins require exactly one media URL.', 400);
-        if (platform === 'instagram' && ['reel','story'].includes(format) && mediaUrls.length !== 1) return errorResponse('Instagram Reels and Stories require exactly one media URL.', 400);
-        if (platform === 'facebook' && ['reel','story'].includes(format) && mediaUrls.length !== 1) return errorResponse('Facebook Reels and Stories require exactly one media URL.', 400);
-        if (platform === 'tiktok' && format === 'video' && mediaUrls.length !== 1) return errorResponse('TikTok video posts require exactly one video URL.', 400);
-        if (platform === 'tiktok' && format === 'image' && (!mediaUrls.length || mediaUrls.length > 35)) return errorResponse('TikTok photo posts require 1–35 image URLs.', 400);
-        if (platform === 'twitter' && format === 'post' && mediaUrls.length > 4) return errorResponse('X posts support up to four images or one video.', 400);
-        if (platform === 'google_business' && format === 'photo' && (profileIds.length !== 1 || text || mediaUrls.length !== 1)) return errorResponse('Google Business gallery photos must be published alone with exactly one image URL and no post text.', 400);
-        if (platform === 'twitter' && format === 'poll' && mediaUrls.length) return errorResponse('X polls cannot include media.', 400);
-        if (platform === 'linkedin' && format === 'poll' && mediaUrls.length) return errorResponse('LinkedIn polls cannot include media.', 400);
+        if (platform === 'pinterest' && mediaCount !== 1) return errorResponse('Pinterest Pins require exactly one media item.', 400);
+        if (platform === 'instagram' && ['reel','story'].includes(format) && mediaCount !== 1) return errorResponse('Instagram Reels and Stories require exactly one media item.', 400);
+        if (platform === 'facebook' && ['reel','story'].includes(format) && mediaCount !== 1) return errorResponse('Facebook Reels and Stories require exactly one media item.', 400);
+        if (platform === 'tiktok' && format === 'video' && mediaCount !== 1) return errorResponse('TikTok video posts require exactly one video URL.', 400);
+        if (platform === 'tiktok' && format === 'image' && (!mediaCount || mediaCount > 35)) return errorResponse('TikTok photo posts require 1–35 image URLs.', 400);
+        if (platform === 'twitter' && format === 'post' && mediaCount > 4) return errorResponse('X posts support up to four images or one video.', 400);
+        if (platform === 'google_business' && format === 'photo' && (profileIds.length !== 1 || text || mediaCount !== 1)) return errorResponse('Google Business gallery photos must be published alone with exactly one image URL and no post text.', 400);
+        if (platform === 'twitter' && format === 'poll' && mediaCount) return errorResponse('X polls cannot include media.', 400);
+        if (platform === 'linkedin' && format === 'poll' && mediaCount) return errorResponse('LinkedIn polls cannot include media.', 400);
         if (['facebook','instagram'].includes(platform) && format === 'story' && text) return errorResponse(platform + ' Stories do not support text captions. Clear the post text and publish the media only.', 400);
-        if (platform === 'facebook' && opts.link && (format !== 'post' || mediaUrls.length)) return errorResponse('Facebook native link posts are feed-post only and cannot be combined with media.', 400);
+        if (platform === 'facebook' && opts.link && (format !== 'post' || mediaCount)) return errorResponse('Facebook native link posts are feed-post only and cannot be combined with media.', 400);
         if (platform === 'facebook' && opts.countries && format !== 'post') return errorResponse('Facebook country targeting applies to feed posts only.', 400);
         if (platform === 'facebook' && opts.location_id && format === 'story') return errorResponse('Facebook Stories do not support location tags.', 400);
         if (platform === 'instagram' && opts.location_id && format === 'story') return errorResponse('Instagram Stories do not support location tags.', 400);
         if (platform === 'instagram' && format === 'story' && opts.alt_text) return errorResponse('Instagram Story posts do not support feed-image alt text.', 400);
-        if (platform === 'google_business' && format === 'photo' && (!mediaUrls.length || mediaUrls.length !== 1)) return errorResponse('Google Business gallery Photo requires exactly one image URL.', 400);
+        if (platform === 'google_business' && format === 'photo' && (!mediaCount || mediaCount !== 1)) return errorResponse('Google Business gallery Photo requires exactly one image URL.', 400);
       }
       const hasPoll = selectedProfiles.some(p => { const s=settings[p.id]||{}; return ['twitter','linkedin'].includes(String(p.platform||'').toLowerCase()) && String(s.format||'post') === 'poll'; });
       if (hasPoll && threadLines.length) return errorResponse('Polls cannot be combined with thread replies.', 400);
@@ -1225,7 +1259,7 @@ async function handlePostproxyRoute(request, env, url, device) {
         }
         if (platform === 'tiktok') {
           if (out.title && (format !== 'image' || Array.from(out.title).length > 90)) return errorResponse('TikTok photo titles are allowed only for image posts and must be 90 characters or fewer.', 400);
-          if (out.photo_cover_index !== undefined && (!Number.isInteger(out.photo_cover_index) || out.photo_cover_index < 0 || out.photo_cover_index >= mediaUrls.length)) return errorResponse('TikTok photo cover index must point to an attached photo (zero-based).', 400);
+          if (out.photo_cover_index !== undefined && (!Number.isInteger(out.photo_cover_index) || out.photo_cover_index < 0 || out.photo_cover_index >= mediaCount)) return errorResponse('TikTok photo cover index must point to an attached photo (zero-based).', 400);
           if (out.audio_volume !== undefined && (!Number.isInteger(out.audio_volume) || out.audio_volume < 0 || out.audio_volume > 100)) return errorResponse('TikTok audio volume must be an integer from 0 to 100.', 400);
           if (out.thumb_offset !== undefined && (!/^\d+$/.test(String(out.thumb_offset)))) return errorResponse('TikTok video thumbnail offset must be a non-negative millisecond value.', 400);
           if (out.cover_url) { let u; try { u = new URL(out.cover_url); } catch { return errorResponse('TikTok cover image URL must be valid.', 400); } if (u.protocol !== 'https:') return errorResponse('TikTok cover image URL must use HTTPS.', 400); }
@@ -1252,7 +1286,7 @@ async function handlePostproxyRoute(request, env, url, device) {
           }
           if (out.cta_action_type && out.cta_action_type !== 'CALL' && !out.cta_url) return errorResponse('Add a URL for the selected Google Business call to action.', 400);
           if (format === 'photo') {
-            if (mediaUrls.length !== 1) return errorResponse('Google Business gallery photos require exactly one image URL.', 400);
+            if (mediaCount !== 1) return errorResponse('Google Business gallery photos require exactly one image URL.', 400);
             for (const key of ['event_title','event_start_date','event_end_date','event_start_time','event_end_time','offer_coupon_code','offer_redeem_url','offer_terms','cta_action_type','cta_url','language_code']) delete out[key];
           }
         }
@@ -1272,11 +1306,32 @@ async function handlePostproxyRoute(request, env, url, device) {
         if (isNaN(d.getTime()) || d.getTime() <= Date.now()) return errorResponse('Choose a valid future scheduling time.', 400);
         post.scheduled_at = d.toISOString();
       }
-      const payload = { post, profiles: profileIds, profile_group_id: tenant.groupId };
-      if (mediaUrls.length) payload.media = mediaUrls;
-      if (Object.keys(platformOptions).length) payload.platforms = platformOptions;
-      if (threadLines.length) payload.thread = threadLines.map(body => ({ body }));
-      const result = await postproxyFetch(tenant.scopedKey, '/api/posts', { method: 'POST', body: payload });
+      let result;
+      if (uploadFiles.length) {
+        // Postproxy accepts multipart media[] uploads. Preserve typed platform options as JSON.
+        const form = new FormData();
+        if (text) form.append('post[body]', text);
+        if (scheduledAt) form.append('post[scheduled_at]', post.scheduled_at);
+        profileIds.forEach(id => form.append('profiles[]', id));
+        form.append('profile_group_id', tenant.groupId);
+        mediaUrls.forEach(mediaUrl => form.append('media[]', mediaUrl));
+        uploadFiles.forEach((file, index) => form.append('media[]', file, String(file.name || ('media-' + index))));
+        const appendNestedFormValue = (target, key, value) => {
+          if (value === undefined || value === null) return;
+          if (Array.isArray(value)) { value.forEach((item, index) => appendNestedFormValue(target, key + '[' + index + ']', item)); return; }
+          if (typeof value === 'object') { Object.entries(value).forEach(([childKey, childValue]) => appendNestedFormValue(target, key + '[' + childKey + ']', childValue)); return; }
+          target.append(key, typeof value === 'boolean' ? String(value) : String(value));
+        };
+        if (Object.keys(platformOptions).length) appendNestedFormValue(form, 'platforms', platformOptions);
+        if (threadLines.length) threadLines.forEach((line, index) => form.append('thread[' + index + '][body]', line));
+        result = await postproxyFetch(tenant.scopedKey, '/api/posts', { method: 'POST', body: form });
+      } else {
+        const payload = { post, profiles: profileIds, profile_group_id: tenant.groupId };
+        if (mediaCount) payload.media = mediaUrls;
+        if (Object.keys(platformOptions).length) payload.platforms = platformOptions;
+        if (threadLines.length) payload.thread = threadLines.map(body => ({ body }));
+        result = await postproxyFetch(tenant.scopedKey, '/api/posts', { method: 'POST', body: payload });
+      }
       return jsonResponse({ success: true, post: result });
     }
 
