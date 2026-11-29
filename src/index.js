@@ -1,6 +1,6 @@
 // ============================================================
-// StudentNija AI Proxy v13.0 – Extended Fallbacks + JSON Reasoning
-// v15 Postproxy extension: tenant-scoped Facebook Page placements and publish routing.
+// StudentNija AI Proxy v18.0 – Verified Postproxy Platform Options + Validation
+// v18 extends v17 with verified platform-specific fields, Bluesky thread publishing and strict format guards.
 // ============================================================
 
 const corsHeaders = {
@@ -102,7 +102,7 @@ export default {
       return jsonResponse({
         success: true,
         service: 'StudentNija AI Proxy',
-        version: '15.0-postproxy-facebook-pages',
+        version: '18.0-postproxy-multiplatform',
         status: 'online',
         timestamp: new Date().toISOString(),
         capabilities: {
@@ -930,7 +930,8 @@ async function handleSocialRoutes(request, env, url) {
 }
 
 const POSTPROXY_BASE = 'https://api.postproxy.dev';
-const POSTPROXY_PLATFORMS = new Set(['facebook','instagram','tiktok','linkedin','youtube','twitter','threads','pinterest','whatsapp','telegram','bluesky']);
+const POSTPROXY_PLATFORMS = new Set(['facebook','instagram','tiktok','linkedin','youtube','twitter','threads','pinterest','whatsapp','telegram','bluesky','google_business']);
+const POSTPROXY_PLACEMENT_PLATFORMS = new Set(['facebook','linkedin','pinterest','telegram','google_business']);
 
 async function postproxyFetch(token, path, options = {}) {
   const headers = new Headers(options.headers || {});
@@ -1027,17 +1028,14 @@ async function handlePostproxyRoute(request, env, url, device) {
       const profiles = await postproxyProfiles(tenant);
       const profile = profiles.find(p => String(p.id) === profileId);
       if (!profile) return errorResponse('That social account is not connected to this customer.', 404);
-      if (String(profile.platform || '').toLowerCase() !== 'facebook') return errorResponse('Page selection is only available for Facebook accounts.', 400);
+      const platform = String(profile.platform || '').toLowerCase();
+      if (!POSTPROXY_PLACEMENT_PLATFORMS.has(platform)) return errorResponse('This account does not have selectable publishing destinations.', 400);
       const placements = await postproxyProfilePlacements(tenant, profileId);
       return jsonResponse({
-        success: true,
-        profileId,
-        platform: 'facebook',
-        syncStatus: profile.placements_sync_status || null,
-        placements: placements.filter(p => p && p.id).map(p => ({
-          id: String(p.id),
-          name: String(p.name || 'Facebook Page'),
-          avatar_url: p.avatar_url || null
+        success: true, profileId, platform, syncStatus: profile.placements_sync_status || null,
+        placements: placements.filter(p => p && (p.id !== undefined)).map(p => ({
+          id: p.id === null ? null : String(p.id), name: String(p.name || 'Publishing destination'),
+          avatar_url: p.avatar_url || null, metadata: p.metadata || {}
         }))
       });
     }
@@ -1045,12 +1043,28 @@ async function handlePostproxyRoute(request, env, url, device) {
     if (path === '/social/postproxy/connect' && request.method === 'POST') {
       const platform = String(body.platform || '').toLowerCase();
       if (!POSTPROXY_PLATFORMS.has(platform)) return errorResponse('That platform is not supported by this connection flow.', 400);
+      const refreshConnection = body.refresh_connection === true || body.refreshConnection === true;
+      const endpoint = '/api/profile_groups/' + encodeURIComponent(tenant.groupId) + '/initialize_connection';
+      if (platform === 'bluesky') {
+        const identifier = String(body.identifier || '').trim();
+        const appPassword = String(body.app_password || '').trim();
+        if (!identifier || !appPassword) return errorResponse('Bluesky requires your handle and an app password. Create one in Bluesky Settings > App Passwords; do not use your main password.', 400);
+        const result = await postproxyFetch(tenant.scopedKey, endpoint, { method: 'POST', body: { platform: 'bluesky', identifier, app_password: appPassword, ...(refreshConnection ? { refresh_connection: true } : {}) } });
+        return jsonResponse({ success: true, connected: true, profile: result.profile || result.data || result });
+      }
+      if (platform === 'telegram') {
+        const botToken = String(body.bot_token || '').trim();
+        if (!botToken) return errorResponse('Telegram requires a bot token from @BotFather. Create a bot with /newbot and submit its token.', 400);
+        const result = await postproxyFetch(tenant.scopedKey, endpoint, { method: 'POST', body: { platform: 'telegram', bot_token: botToken, ...(refreshConnection ? { refresh_connection: true } : {}) } });
+        return jsonResponse({ success: true, connected: true, profile: result.profile || result.data || result, nextStep: result.next_step || null });
+      }
       const ticket = socialRandom(40);
       const redirectUrl = url.origin + '/social/postproxy/callback?ticket=' + encodeURIComponent(ticket);
       await env.SOCIAL_KV.put('postproxy:ticket:' + ticket, JSON.stringify({ deviceId: device.id, createdAt: Date.now() }), { expirationTtl: 1800 });
-      // Leave WhatsApp onboarding unspecified so Postproxy can present its supported setup choices.
       const payload = { platform, redirect_url: redirectUrl };
-      const result = await postproxyFetch(tenant.scopedKey, '/api/profile_groups/' + encodeURIComponent(tenant.groupId) + '/initialize_connection', { method: 'POST', body: payload });
+      if (refreshConnection) payload.refresh_connection = true;
+      // WhatsApp onboarding is intentionally left unspecified; Postproxy presents its setup choices.
+      const result = await postproxyFetch(tenant.scopedKey, endpoint, { method: 'POST', body: payload });
       const connectUrl = result.url || (result.data && result.data.url);
       if (!connectUrl) throw new Error('Postproxy did not return a connection URL.');
       return jsonResponse({ success: true, url: connectUrl });
@@ -1067,49 +1081,210 @@ async function handlePostproxyRoute(request, env, url, device) {
 
     if (path === '/social/postproxy/publish' && request.method === 'POST') {
       const text = String(body.text || '').trim();
-      const profileIds = Array.isArray(body.profileIds) ? body.profileIds.map(String).filter(Boolean) : [];
-      const facebookPageIds = body.facebookPageIds && typeof body.facebookPageIds === 'object' && !Array.isArray(body.facebookPageIds) ? body.facebookPageIds : {};
-      const mediaUrl = String(body.mediaUrl || '').trim();
+      const profileIds = Array.isArray(body.profileIds) ? Array.from(new Set(body.profileIds.map(String).filter(Boolean))) : [];
+      const destinations = body.destinations && typeof body.destinations === 'object' && !Array.isArray(body.destinations) ? body.destinations : {};
+      const settings = body.settings && typeof body.settings === 'object' && !Array.isArray(body.settings) ? body.settings : {};
+      const mediaUrls = Array.isArray(body.mediaUrls) ? body.mediaUrls.map(x => String(x || '').trim()).filter(Boolean) : (String(body.mediaUrl || '').trim() ? [String(body.mediaUrl).trim()] : []);
+      const threadLines = Array.isArray(body.thread) ? body.thread.map(x => String(x || '').trim()).filter(Boolean) : [];
       const scheduledAt = String(body.scheduledAt || '').trim();
-      if (!text && !mediaUrl) return errorResponse('Add post text or a media URL.', 400);
       if (!profileIds.length) return errorResponse('Select at least one connected social account.', 400);
+      if (!text && !mediaUrls.length && !(settings[profileIds[0]] && settings[profileIds[0]].format === 'photo')) return errorResponse('Add post text or media first.', 400);
+      if (mediaUrls.length > 35) return errorResponse('You can attach up to 35 media URLs in one post.', 400);
+      const mediaKinds = mediaUrls.map(raw => { try { const path = new URL(raw).pathname.toLowerCase(); if (/\.(mp4|mov|avi|m4v|webm)$/.test(path)) return 'video'; if (/\.(jpe?g|png|gif|webp)$/.test(path)) return 'image'; if (/\.(pdf|docx?|pptx?)$/.test(path)) return 'document'; return 'unknown'; } catch { return 'unknown'; } });
+      for (const mediaUrl of mediaUrls) {
+        let u; try { u = new URL(mediaUrl); } catch { return errorResponse('One or more media links are not valid URLs.', 400); }
+        if (u.protocol !== 'https:' || !u.hostname || ['localhost','127.0.0.1'].includes(u.hostname)) return errorResponse('Media links must be public HTTPS URLs.', 400);
+      }
       const profiles = await postproxyProfiles(tenant);
-      const allowed = new Set(profiles.map(p => String(p.id)));
+      const allowed = new Map(profiles.map(p => [String(p.id), p]));
       if (profileIds.some(id => !allowed.has(id))) return errorResponse('One or more selected accounts are not connected to this customer.', 403);
-      const selectedProfiles = profileIds.map(id => profiles.find(p => String(p.id) === id)).filter(Boolean);
-      const platforms = selectedProfiles.map(p => String(p.platform || '').toLowerCase());
-      if (platforms.some(p => ['instagram','tiktok','youtube'].includes(p)) && !mediaUrl) {
-        return errorResponse('Instagram, TikTok and YouTube posts require a public image or video URL.', 400);
+      const selectedProfiles = profileIds.map(id => allowed.get(id));
+      const platformIds = selectedProfiles.map(p => String(p.platform || '').toLowerCase());
+      if (platformIds.some(p => p === 'whatsapp')) return errorResponse('WhatsApp Business is messaging-only and cannot publish posts.', 400);
+      if (platformIds.some(p => !POSTPROXY_PLATFORMS.has(p))) return errorResponse('One or more selected accounts are not supported for publishing.', 400);
+      if (new Set(platformIds).size !== platformIds.length) return errorResponse('Only one connected profile per platform can be targeted in a single Postproxy post. Select one account for each platform.', 400);
+
+      const limits = { facebook:63206, instagram:2200, tiktok:2200, linkedin:3000, youtube:5000, twitter:280, threads:500, pinterest:500, bluesky:300, telegram:4096, google_business:1500 };
+      for (const profile of selectedProfiles) {
+        const platform = String(profile.platform || '').toLowerCase();
+        const opts = settings[profile.id] && typeof settings[profile.id] === 'object' ? settings[profile.id] : {};
+        const format = String(opts.format || (platform === 'tiktok' ? 'video' : platform === 'google_business' ? 'standard' : platform === 'pinterest' ? 'pin' : 'post'));
+        const len = Array.from(text).length;
+        if (text && limits[platform] && len > ((platform === 'facebook' && format === 'reel') ? 2200 : limits[platform])) return errorResponse('Your ' + platform + ' text exceeds the documented character limit (' + limits[platform] + ').', 400);
+        const maxMedia = { facebook:10, instagram:10, tiktok:format === 'image' ? 35 : 1, linkedin:20, youtube:1, twitter:4, threads:20, pinterest:1, bluesky:4, telegram:10, google_business:1 }[platform];
+        if (mediaUrls.length > maxMedia) return errorResponse('Too many media URLs for ' + platform + '. Maximum for this format: ' + maxMedia + '.', 400);
+        if (['instagram','tiktok','youtube','pinterest'].includes(platform) && !mediaUrls.length) return errorResponse(platform + ' requires media. Add public media URLs before publishing.', 400);
+        if (platform === 'facebook' && ['reel','story'].includes(format) && !mediaUrls.length) return errorResponse('Facebook Reels and Stories require media.', 400);
+        if (platform === 'google_business' && format === 'photo' && !mediaUrls.length) return errorResponse('Google Business gallery photos require one image URL.', 400);
+        if (platform === 'youtube' && mediaUrls.length !== 1) return errorResponse('YouTube requires exactly one video URL.', 400);
+        if (platform === 'youtube' && mediaKinds[0] === 'image') return errorResponse('YouTube requires a video URL, not an image URL.', 400);
+        if (platform === 'facebook' && format === 'reel' && mediaKinds[0] === 'image') return errorResponse('Facebook Reels require a video URL.', 400);
+        if (platform === 'facebook' && format === 'story' && mediaKinds[0] === 'document') return errorResponse('Facebook Stories support image or video media, not documents.', 400);
+        if (platform === 'facebook' && format === 'post' && mediaKinds.includes('image') && mediaKinds.includes('video')) return errorResponse('Facebook feed posts cannot mix images and video in the same post.', 400);
+        if (platform === 'instagram' && format === 'reel' && mediaKinds[0] === 'image') return errorResponse('Instagram Reels require a video URL.', 400);
+        if (platform === 'bluesky' && mediaKinds.includes('image') && mediaKinds.includes('video')) return errorResponse('Bluesky cannot mix images and video in the same post.', 400);
+        if (platform === 'tiktok' && format === 'video' && mediaKinds[0] === 'image') return errorResponse('TikTok video mode requires a video URL.', 400);
+        if (platform === 'tiktok' && format === 'image' && mediaKinds.some(k => k === 'video' || k === 'document')) return errorResponse('TikTok photo mode accepts image URLs only.', 400);
+        if (platform === 'google_business' && mediaKinds.some(k => k === 'video' || k === 'document')) return errorResponse('Google Business local posts accept image media only; video is not supported.', 400);
+        if (platform === 'youtube' && !String(opts.title || '').trim()) return errorResponse('YouTube requires a video title.', 400);
+        if (platform === 'pinterest' && mediaUrls.length !== 1) return errorResponse('Pinterest Pins require exactly one media URL.', 400);
+        if (platform === 'instagram' && ['reel','story'].includes(format) && mediaUrls.length !== 1) return errorResponse('Instagram Reels and Stories require exactly one media URL.', 400);
+        if (platform === 'facebook' && ['reel','story'].includes(format) && mediaUrls.length !== 1) return errorResponse('Facebook Reels and Stories require exactly one media URL.', 400);
+        if (platform === 'tiktok' && format === 'video' && mediaUrls.length !== 1) return errorResponse('TikTok video posts require exactly one video URL.', 400);
+        if (platform === 'tiktok' && format === 'image' && (!mediaUrls.length || mediaUrls.length > 35)) return errorResponse('TikTok photo posts require 1–35 image URLs.', 400);
+        if (platform === 'twitter' && format === 'post' && mediaUrls.length > 4) return errorResponse('X posts support up to four images or one video.', 400);
+        if (platform === 'google_business' && format === 'photo' && (profileIds.length !== 1 || text || mediaUrls.length !== 1)) return errorResponse('Google Business gallery photos must be published alone with exactly one image URL and no post text.', 400);
+        if (platform === 'twitter' && format === 'poll' && mediaUrls.length) return errorResponse('X polls cannot include media.', 400);
+        if (platform === 'linkedin' && format === 'poll' && mediaUrls.length) return errorResponse('LinkedIn polls cannot include media.', 400);
+        if (['facebook','instagram'].includes(platform) && format === 'story' && text) return errorResponse(platform + ' Stories do not support text captions. Clear the post text and publish the media only.', 400);
+        if (platform === 'facebook' && opts.link && (format !== 'post' || mediaUrls.length)) return errorResponse('Facebook native link posts are feed-post only and cannot be combined with media.', 400);
+        if (platform === 'facebook' && opts.countries && format !== 'post') return errorResponse('Facebook country targeting applies to feed posts only.', 400);
+        if (platform === 'facebook' && opts.location_id && format === 'story') return errorResponse('Facebook Stories do not support location tags.', 400);
+        if (platform === 'instagram' && opts.location_id && format === 'story') return errorResponse('Instagram Stories do not support location tags.', 400);
+        if (platform === 'instagram' && format === 'story' && opts.alt_text) return errorResponse('Instagram Story posts do not support feed-image alt text.', 400);
+        if (platform === 'google_business' && format === 'photo' && (!mediaUrls.length || mediaUrls.length !== 1)) return errorResponse('Google Business gallery Photo requires exactly one image URL.', 400);
       }
-      const facebookProfiles = selectedProfiles.filter(p => String(p.platform || '').toLowerCase() === 'facebook');
-      if (facebookProfiles.length > 1) return errorResponse('Select one Facebook connection per post. You can choose its destination Page below the account.', 400);
+      const hasPoll = selectedProfiles.some(p => { const s=settings[p.id]||{}; return ['twitter','linkedin'].includes(String(p.platform||'').toLowerCase()) && String(s.format||'post') === 'poll'; });
+      if (hasPoll && threadLines.length) return errorResponse('Polls cannot be combined with thread replies.', 400);
+      if (threadLines.length && selectedProfiles.some(p => !['twitter','threads','bluesky'].includes(String(p.platform||'').toLowerCase()))) return errorResponse('Postproxy post chains are supported only for X, Threads and Bluesky. Remove other platforms or clear thread replies.', 400);
+      if (threadLines.length > 20) return errorResponse('A thread can contain at most 20 reply posts.', 400);
+      const threadLimit = Math.min(...selectedProfiles.map(p => ({twitter:280,threads:500,bluesky:300}[String(p.platform||'').toLowerCase()] || 500)));
+      for (const line of threadLines) { if (Array.from(line).length > threadLimit) return errorResponse('Each thread reply exceeds the selected platform character limit (' + threadLimit + ').', 400); }
+      for (const line of threadLines) { const max = selectedProfiles.some(p => String(p.platform || '').toLowerCase() === 'twitter') ? 280 : 500; if (Array.from(line).length > max) return errorResponse('Each thread reply exceeds the supported character limit (' + max + ').', 400); }
+
       const platformOptions = {};
-      if (facebookProfiles.length) {
-        const facebookProfile = facebookProfiles[0];
-        const pageId = String(facebookPageIds[facebookProfile.id] || '').trim();
-        if (!pageId) return errorResponse('Choose a Facebook Page before publishing.', 400);
-        const placements = await postproxyProfilePlacements(tenant, facebookProfile.id);
-        if (!placements.length) {
-          if (facebookProfile.placements_sync_status === 'syncing') return errorResponse('Your Facebook Pages are still syncing in Postproxy. Tap Refresh in the app and try again shortly.', 409);
-          if (facebookProfile.placements_sync_status === 'failed') return errorResponse('Postproxy could not sync your Facebook Pages. Reconnect Facebook in Accounts, then refresh the Page list.', 409);
-          return errorResponse('No Facebook Pages are available for this connection. Confirm the Facebook login manages a Page and has Page access.', 409);
+      const allow = {
+        facebook: ['format','title','first_comment','made_with_ai','alt_text','link','countries','location_id','collaborators'],
+        instagram: ['format','first_comment','disable_comment','made_with_ai','alt_text','location_id','share_to_feed','cover_url','audio_name','audio_id','audio_volume','video_volume','strip_audio'],
+        tiktok: ['format','privacy_status','made_with_ai','disable_comment','disable_duet','disable_stitch','upload_as_draft','title','photo_cover_index','auto_add_music','audio_id','audio_volume','brand_content_toggle','brand_organic_toggle','cover_url','thumb_offset'],
+        youtube: ['title','privacy_status','made_for_kids','contains_synthetic_media','tags','playlist_id','category_id'],
+        linkedin: ['format','poll_question','poll_options','poll_duration_days','alt_text','document_title','countries'],
+        twitter: ['format','poll_options','poll_duration_minutes','alt_text'],
+        threads: ['topic_tag','alt_text'],
+        pinterest: ['title','destination_link','alt_text','cover_url','thumb_offset'],
+        telegram: ['parse_mode','disable_link_preview','disable_notification'],
+        bluesky: ['alt_text'],
+        google_business: ['format','event_title','event_start_date','event_end_date','event_start_time','event_end_time','offer_coupon_code','offer_redeem_url','offer_terms','cta_action_type','cta_url','language_code']
+      };
+      const placementParam = { facebook:'page_id', linkedin:'organization_id', pinterest:'board_id', telegram:'chat_id', google_business:'location_id' };
+      for (const profile of selectedProfiles) {
+        const profileId = String(profile.id), platform = String(profile.platform || '').toLowerCase();
+        const src = settings[profileId] && typeof settings[profileId] === 'object' ? settings[profileId] : {};
+        const out = {};
+        for (const key of (allow[platform] || [])) {
+          let value = src[key];
+          if (value === undefined || value === null || value === '') continue;
+          if (['made_with_ai','disable_comment','made_for_kids','contains_synthetic_media','disable_duet','disable_stitch','upload_as_draft','disable_link_preview','disable_notification','share_to_feed','strip_audio','auto_add_music','brand_content_toggle','brand_organic_toggle'].includes(key)) value = value === true || value === 'true';
+          if (['poll_options','tags','countries','collaborators'].includes(key)) value = Array.isArray(value) ? value : String(value).split(key === 'poll_options' ? /\r?\n/ : ',').map(x => String(x).trim()).filter(Boolean);
+          if (['poll_duration_days','poll_duration_minutes','photo_cover_index','audio_volume','video_volume'].includes(key)) value = Number(value);
+          if (key === 'thumb_offset' && platform === 'pinterest') value = Number(value);
+          if (key === 'thumb_offset' && platform === 'tiktok') value = String(value);
+          out[key] = value;
         }
-        if (!placements.some(p => String(p && p.id || '') === pageId)) {
-          return errorResponse('The selected Facebook Page is no longer available. Refresh the Page list and select it again.', 409);
+        const format = String(out.format || (platform === 'tiktok' ? 'video' : platform === 'google_business' ? 'standard' : platform === 'pinterest' ? 'pin' : 'post'));
+        if (placementParam[platform]) {
+          const destination = String(destinations[profileId] || '').trim();
+          const placements = await postproxyProfilePlacements(tenant, profileId);
+          if (platform === 'linkedin' && destination === '__personal__') {
+            if (!placements.some(p => p && p.id === null)) return errorResponse('Your LinkedIn profile does not expose a personal-profile placement. Refresh destinations and choose an organization.', 409);
+            if (destination && destination !== '__personal__') out.organization_id = destination;
+          } else {
+            if (!destination) return errorResponse('Choose a ' + ({facebook:'Facebook Page',linkedin:'LinkedIn organization',pinterest:'Pinterest board',telegram:'Telegram channel',google_business:'Google Business location'}[platform]) + ' before publishing.', 400);
+            if (!placements.some(p => String(p && p.id !== null ? p.id : '') === destination)) return errorResponse('The selected destination is no longer available for ' + platform + '. Refresh the destination list and select it again.', 409);
+            out[placementParam[platform]] = destination;
+          }
         }
-        platformOptions.facebook = { page_id: pageId };
+        if (platform === 'twitter' && format === 'poll') {
+          if (!Array.isArray(out.poll_options) || out.poll_options.length < 2 || out.poll_options.length > 4 || out.poll_options.some(x => Array.from(x).length > 25)) return errorResponse('X polls need 2–4 options, each no longer than 25 characters.', 400);
+          if (!Number.isInteger(out.poll_duration_minutes) || out.poll_duration_minutes < 5 || out.poll_duration_minutes > 10080) return errorResponse('Choose an X poll duration from 5 minutes to 7 days.', 400);
+          if (Array.from(text).length > 280) return errorResponse('X poll question must be 280 characters or fewer.', 400);
+        }
+        if (platform === 'linkedin' && format === 'poll') {
+          if (!out.poll_question || Array.from(out.poll_question).length < 1 || Array.from(out.poll_question).length > 140) return errorResponse('LinkedIn poll questions must be 1–140 characters.', 400);
+          if (!Array.isArray(out.poll_options) || out.poll_options.length < 2 || out.poll_options.length > 4 || out.poll_options.some(x => Array.from(x).length > 30)) return errorResponse('LinkedIn polls need 2–4 options, each no longer than 30 characters.', 400);
+          if (![1,3,7,14].includes(out.poll_duration_days)) return errorResponse('LinkedIn poll duration must be 1, 3, 7 or 14 days.', 400);
+        }
+        if (platform === 'youtube' && out.title && Array.from(out.title).length > 100) return errorResponse('YouTube titles must be 100 characters or fewer.', 400);
+        if (platform === 'pinterest' && out.title && Array.from(out.title).length > 100) return errorResponse('Pinterest titles must be 100 characters or fewer.', 400);
+        if (platform === 'facebook') {
+          if (out.link) { let u; try { u = new URL(out.link); } catch { return errorResponse('Facebook link preview must be a valid HTTP or HTTPS URL.', 400); } if (!['http:','https:'].includes(u.protocol)) return errorResponse('Facebook link preview must use HTTP or HTTPS.', 400); }
+          if (out.countries && (!Array.isArray(out.countries) || out.countries.length > 25 || out.countries.some(c => !/^[A-Za-z]{2}$/.test(c)))) return errorResponse('Facebook country targeting requires ISO 3166-1 alpha-2 codes (maximum 25).', 400);
+          if (out.collaborators && (format !== 'reel' || out.collaborators.length > 10 || out.collaborators.some(x => !/^\d+$/.test(x)))) return errorResponse('Facebook Reel collaborators must be up to 10 numeric Page IDs.', 400);
+          if (out.location_id && !/^\d+$/.test(String(out.location_id))) return errorResponse('Facebook location_id must be a numeric Facebook Page ID.', 400);
+          if (format !== 'reel') delete out.title;
+          if (format !== 'reel') delete out.collaborators;
+          if (format === 'story') { delete out.location_id; delete out.first_comment; delete out.made_with_ai; delete out.alt_text; }
+        }
+        if (platform === 'instagram') {
+          if (out.location_id && !/^\d+$/.test(String(out.location_id))) return errorResponse('Instagram location_id must be a numeric Facebook Page ID with an address.', 400);
+          if (format !== 'post') delete out.alt_text;
+          if (format === 'story') { delete out.location_id; delete out.first_comment; delete out.disable_comment; delete out.cover_url; delete out.audio_name; delete out.audio_id; delete out.audio_volume; delete out.video_volume; delete out.share_to_feed; }
+          if (format !== 'reel') { delete out.disable_comment; delete out.cover_url; delete out.audio_name; delete out.audio_id; delete out.audio_volume; delete out.video_volume; delete out.share_to_feed; }
+          if (format !== 'reel' && format !== 'story') delete out.strip_audio;
+          for (const k of ['audio_volume','video_volume']) if (out[k] !== undefined && (!Number.isInteger(out[k]) || out[k] < 0 || out[k] > 100)) return errorResponse('Instagram audio and video volume must be integers from 0 to 100.', 400);
+        }
+        if (platform === 'tiktok') {
+          if (out.title && (format !== 'image' || Array.from(out.title).length > 90)) return errorResponse('TikTok photo titles are allowed only for image posts and must be 90 characters or fewer.', 400);
+          if (out.photo_cover_index !== undefined && (!Number.isInteger(out.photo_cover_index) || out.photo_cover_index < 0 || out.photo_cover_index >= mediaUrls.length)) return errorResponse('TikTok photo cover index must point to an attached photo (zero-based).', 400);
+          if (out.audio_volume !== undefined && (!Number.isInteger(out.audio_volume) || out.audio_volume < 0 || out.audio_volume > 100)) return errorResponse('TikTok audio volume must be an integer from 0 to 100.', 400);
+          if (out.thumb_offset !== undefined && (!/^\d+$/.test(String(out.thumb_offset)))) return errorResponse('TikTok video thumbnail offset must be a non-negative millisecond value.', 400);
+          if (out.cover_url) { let u; try { u = new URL(out.cover_url); } catch { return errorResponse('TikTok cover image URL must be valid.', 400); } if (u.protocol !== 'https:') return errorResponse('TikTok cover image URL must use HTTPS.', 400); }
+          if (format === 'video') { delete out.photo_cover_index; delete out.auto_add_music; }
+          if (format === 'image') { delete out.disable_duet; delete out.disable_stitch; delete out.cover_url; delete out.thumb_offset; }
+          if (out.brand_content_toggle && out.brand_organic_toggle) return errorResponse('Choose either third-party paid partnership or own-brand promotion, not both.', 400);
+        }
+        if (platform === 'linkedin') {
+          if (out.countries && !out.organization_id) return errorResponse('LinkedIn country targeting is available only when publishing to an organization page.', 400);
+          if (out.document_title && (Array.from(out.document_title).length > 200 || format === 'poll')) return errorResponse('LinkedIn document title must be 200 characters or fewer and cannot be used on a poll.', 400);
+          if (out.countries && (!Array.isArray(out.countries) || out.countries.length > 25 || out.countries.some(c => !/^[A-Za-z]{2}$/.test(c)))) return errorResponse('LinkedIn country targeting requires ISO 3166-1 alpha-2 codes (maximum 25).', 400);
+        }
+        if (platform === 'pinterest') {
+          if (out.destination_link) { let u; try { u = new URL(out.destination_link); } catch { return errorResponse('Pinterest destination link must be a valid URL.', 400); } if (!['http:','https:'].includes(u.protocol)) return errorResponse('Pinterest destination link must use HTTP or HTTPS.', 400); }
+          if (out.cover_url) { let u; try { u = new URL(out.cover_url); } catch { return errorResponse('Pinterest video cover URL must be valid.', 400); } if (u.protocol !== 'https:') return errorResponse('Pinterest video cover URL must use HTTPS.', 400); }
+          if (out.thumb_offset !== undefined && (!Number.isInteger(out.thumb_offset) || out.thumb_offset < 0)) return errorResponse('Pinterest thumbnail offset must be a non-negative whole number of seconds.', 400);
+          if (mediaKinds[0] !== 'video') { delete out.cover_url; delete out.thumb_offset; }
+        }
+        if (platform === 'google_business') {
+          if (format === 'event' || format === 'offer') {
+            if (!out.event_start_date || !out.event_end_date) return errorResponse('Google Business events and offers require start and end dates.', 400);
+            if (out.event_end_date < out.event_start_date) return errorResponse('Google Business end date cannot be before the start date.', 400);
+            if (format === 'event' && !out.event_title) return errorResponse('Google Business events require an event title.', 400);
+          }
+          if (out.cta_action_type && out.cta_action_type !== 'CALL' && !out.cta_url) return errorResponse('Add a URL for the selected Google Business call to action.', 400);
+          if (format === 'photo') {
+            if (mediaUrls.length !== 1) return errorResponse('Google Business gallery photos require exactly one image URL.', 400);
+            for (const key of ['event_title','event_start_date','event_end_date','event_start_time','event_end_time','offer_coupon_code','offer_redeem_url','offer_terms','cta_action_type','cta_url','language_code']) delete out[key];
+          }
+        }
+        delete out.format;
+        if (format !== 'post' || ['facebook','instagram','tiktok','linkedin','twitter','google_business'].includes(platform)) out.format = format;
+        if (platform === 'tiktok') {
+          if (src.allow_comment !== undefined) out.disable_comment = !(src.allow_comment === true || src.allow_comment === 'true');
+          if (src.allow_duet !== undefined) out.disable_duet = !(src.allow_duet === true || src.allow_duet === 'true');
+          if (src.allow_stitch !== undefined) out.disable_stitch = !(src.allow_stitch === true || src.allow_stitch === 'true');
+        }
+        if (Object.keys(out).length) platformOptions[platform] = out;
       }
-      const post = { body: text };
+      const post = {};
+      if (text) post.body = text;
       if (scheduledAt) {
         const d = new Date(scheduledAt);
         if (isNaN(d.getTime()) || d.getTime() <= Date.now()) return errorResponse('Choose a valid future scheduling time.', 400);
         post.scheduled_at = d.toISOString();
       }
       const payload = { post, profiles: profileIds, profile_group_id: tenant.groupId };
-      if (mediaUrl) payload.media = [mediaUrl];
+      if (mediaUrls.length) payload.media = mediaUrls;
       if (Object.keys(platformOptions).length) payload.platforms = platformOptions;
+      if (threadLines.length) payload.thread = threadLines.map(body => ({ body }));
       const result = await postproxyFetch(tenant.scopedKey, '/api/posts', { method: 'POST', body: payload });
       return jsonResponse({ success: true, post: result });
+    }
+
+    if (path === '/social/postproxy/posts' && request.method === 'GET') {
+      const postId = String(url.searchParams.get('post_id') || '').trim();
+      if (!postId) return errorResponse('Choose a Postproxy post ID.', 400);
+      const result = await postproxyFetch(tenant.scopedKey, '/api/posts/' + encodeURIComponent(postId));
+      return jsonResponse({ success: true, post: result.data || result });
     }
 
     if (path === '/social/postproxy/comments' && request.method === 'GET') {
@@ -1124,6 +1299,35 @@ async function handlePostproxyRoute(request, env, url, device) {
       return jsonResponse({ success: true, comments: Array.isArray(result.data) ? result.data : [] });
     }
 
+    if (path === '/social/postproxy/profile-comments' && request.method === 'GET') {
+      const profileId = String(url.searchParams.get('profile_id') || ''), placementId = String(url.searchParams.get('placement_id') || '');
+      if (!profileId) return errorResponse('Choose a Facebook Page or Google Business Profile.', 400);
+      const profiles = await postproxyProfiles(tenant);
+      const profile = profiles.find(p => String(p.id) === profileId);
+      if (!profile) return errorResponse('That profile does not belong to this customer.', 404);
+      const platform = String(profile.platform || '').toLowerCase();
+      if (!['facebook','google_business'].includes(platform)) return errorResponse('Profile reviews are available only for Facebook Pages and Google Business Profiles.', 400);
+      let endpoint = '/api/profiles/' + encodeURIComponent(profileId) + '/comments?per_page=50&page=1';
+      if (placementId) {
+        const placements = await postproxyProfilePlacements(tenant, profileId);
+        if (!placements.some(p => String(p && p.id) === placementId)) return errorResponse('The selected Page or location is not available for this profile.', 409);
+        endpoint += '&placement_id=' + encodeURIComponent(placementId);
+      }
+      const result = await postproxyFetch(tenant.scopedKey, endpoint);
+      return jsonResponse({ success: true, comments: Array.isArray(result.data) ? result.data : [] });
+    }
+
+    if (path === '/social/postproxy/profile-comments/reply' && request.method === 'POST') {
+      const profileId = String(body.profileId || ''), commentId = String(body.commentId || ''), text = String(body.text || '').trim();
+      if (!profileId || !commentId || !text) return errorResponse('Profile, review and reply text are required.', 400);
+      const profiles = await postproxyProfiles(tenant);
+      const profile = profiles.find(p => String(p.id) === profileId);
+      if (!profile) return errorResponse('That profile does not belong to this customer.', 404);
+      if (!['facebook','google_business'].includes(String(profile.platform || '').toLowerCase())) return errorResponse('Profile review replies are not supported for this platform.', 400);
+      const result = await postproxyFetch(tenant.scopedKey, '/api/profiles/' + encodeURIComponent(profileId) + '/comments', { method: 'POST', body: { body: text, parent_id: commentId } });
+      return jsonResponse({ success: true, reply: result });
+    }
+
     if (path === '/social/postproxy/comments/reply' && request.method === 'POST') {
       const profileId = String(body.profileId || ''), postId = String(body.postId || ''), commentId = String(body.commentId || ''), text = String(body.text || '').trim();
       if (!profileId || !postId || !commentId || !text) return errorResponse('Profile, post, comment and reply text are required.', 400);
@@ -1133,6 +1337,21 @@ async function handlePostproxyRoute(request, env, url, device) {
         method: 'POST', body: { body: text, parent_id: commentId },
       });
       return jsonResponse({ success: true, reply: result });
+    }
+
+    if (path === '/social/postproxy/templates' && request.method === 'GET') {
+      const profileId = String(url.searchParams.get('profile_id') || '');
+      if (!profileId) return errorResponse('Choose a WhatsApp Business account.', 400);
+      const profiles = await postproxyProfiles(tenant);
+      const profile = profiles.find(p => String(p.id) === profileId);
+      if (!profile) return errorResponse('That profile does not belong to this customer.', 404);
+      if (String(profile.platform || '').toLowerCase() !== 'whatsapp') return errorResponse('Message templates are available only for WhatsApp Business profiles.', 400);
+      const result = await postproxyFetch(tenant.scopedKey, '/api/profiles/' + encodeURIComponent(profileId) + '/templates?status=approved');
+      const rows = Array.isArray(result.data) ? result.data : [];
+      return jsonResponse({ success: true, templates: rows.filter(t => String(t.status || '').toUpperCase() === 'APPROVED').map(t => ({
+        id: t.id || null, name: String(t.name || ''), language: String(t.language || 'en_US'),
+        status: String(t.status || ''), variable_count: Number(t.variable_count || 0)
+      })).filter(t => t.name) });
     }
 
     if (path === '/social/postproxy/chats' && request.method === 'GET') {
@@ -1151,9 +1370,31 @@ async function handlePostproxyRoute(request, env, url, device) {
     }
 
     if (path === '/social/postproxy/messages' && request.method === 'POST') {
-      const chatId = String(body.chatId || ''), text = String(body.text || '').trim();
-      if (!chatId || !text) return errorResponse('Conversation and message text are required.', 400);
-      const result = await postproxyFetch(tenant.scopedKey, '/api/chats/' + encodeURIComponent(chatId) + '/messages', { method: 'POST', body: { body: text } });
+      const chatId = String(body.chatId || '').trim();
+      if (!chatId) return errorResponse('Choose a conversation first.', 400);
+      let messagePayload;
+      if (body.template && typeof body.template === 'object') {
+        const name = String(body.template.name || '').trim();
+        const language = String(body.template.language || 'en_US').trim();
+        const variables = Array.isArray(body.template.variables) ? body.template.variables.map(v => String(v)) : [];
+        const profileId = String(body.profileId || '').trim();
+        if (!name || !language || !profileId) return errorResponse('Choose an approved WhatsApp template and connected WhatsApp profile.', 400);
+        const profiles = await postproxyProfiles(tenant);
+        const profile = profiles.find(p => String(p.id) === profileId);
+        if (!profile || String(profile.platform || '').toLowerCase() !== 'whatsapp') return errorResponse('The selected template does not belong to a connected WhatsApp Business profile.', 403);
+        const templateResult = await postproxyFetch(tenant.scopedKey, '/api/profiles/' + encodeURIComponent(profileId) + '/templates/' + encodeURIComponent(name) + '?language=' + encodeURIComponent(language));
+        const template = templateResult.data || templateResult.template || templateResult;
+        if (String(template.status || '').toUpperCase() !== 'APPROVED') return errorResponse('This WhatsApp template is not approved and cannot be sent.', 409);
+        const expected = Number(template.variable_count || 0);
+        if (variables.length !== expected) return errorResponse('This WhatsApp template requires exactly ' + expected + ' variable value(s).', 400);
+        if (variables.length > 100 || variables.some(v => v.length > 1024)) return errorResponse('WhatsApp template variables exceed the supported size.', 400);
+        messagePayload = { template: { name, language, variables } };
+      } else {
+        const text = String(body.text || '').trim();
+        if (!text) return errorResponse('Conversation and message text are required.', 400);
+        messagePayload = { body: text };
+      }
+      const result = await postproxyFetch(tenant.scopedKey, '/api/chats/' + encodeURIComponent(chatId) + '/messages', { method: 'POST', body: messagePayload });
       return jsonResponse({ success: true, message: result });
     }
 
