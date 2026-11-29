@@ -4,8 +4,8 @@
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Methods': 'POST, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type',
+  'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+  'Access-Control-Allow-Headers': 'Content-Type, X-SM-Device, X-SM-Device-Key',
   'Access-Control-Max-Age': '86400',
 };
 
@@ -88,11 +88,20 @@ export default {
     const url = new URL(request.url);
     const path = url.pathname;
 
+    // Social OAuth/account routes share this Worker with the original AI proxy.
+    if (path.startsWith('/social/')) {
+      try { return await handleSocialRoutes(request, env, url); }
+      catch (error) {
+        console.error('[Social OAuth] Unhandled error:', error);
+        return jsonResponse({ success: false, error: 'Social account service failed safely. Please try again.' }, 500);
+      }
+    }
+
     if (path === '/health' && request.method === 'GET') {
       return jsonResponse({
         success: true,
         service: 'StudentNija AI Proxy',
-        version: '13.0',
+        version: '14.0-postproxy',
         status: 'online',
         timestamp: new Date().toISOString(),
         capabilities: {
@@ -869,4 +878,623 @@ function jsonResponse(data, status = 200) {
 
 function errorResponse(message, status = 500) {
   return jsonResponse({ success: false, error: message }, status);
+}
+
+// ============================================================
+// SOCIAL MANAGER ACCOUNT CONNECTIONS
+// OAuth code is exchanged here; provider secrets and tokens never
+// enter the DroidScript source or WebView.
+// Required binding: SOCIAL_KV (Cloudflare KV)
+// Required secret: SOCIAL_ENCRYPTION_KEY (random secret, 32+ chars)
+// ============================================================
+
+const SOCIAL_META_VERSION_DEFAULT = 'v25.0';
+const SOCIAL_DEVICE_RE = /^[A-Za-z0-9_-]{12,80}$/;
+
+async function handleSocialRoutes(request, env, url) {
+  const path = url.pathname;
+  if (!env.SOCIAL_KV) return errorResponse('Social storage is not configured. Add the SOCIAL_KV binding.', 503);
+  if (!env.SOCIAL_ENCRYPTION_KEY || String(env.SOCIAL_ENCRYPTION_KEY).length < 32) {
+    return errorResponse('Social storage encryption is not configured. Add SOCIAL_ENCRYPTION_KEY as a Worker secret (32+ characters).', 503);
+  }
+
+  // Postproxy redirects back here after the customer completes hosted OAuth.
+  if (path === '/social/postproxy/callback' && request.method === 'GET') {
+    return await postproxyOAuthCallback(env, url);
+  }
+
+  if (path.startsWith('/social/postproxy/')) {
+    if (!env.POSTPROXY_API_KEY) return errorResponse('Postproxy is not configured. Add POSTPROXY_API_KEY as a Worker secret.', 503);
+    const device = await requireSocialDevice(request, env, path === '/social/postproxy/bootstrap' || path === '/social/postproxy/profiles');
+    if (device instanceof Response) return device;
+    return await handlePostproxyRoute(request, env, url, device);
+  }
+
+  // Retain the previous direct-OAuth routes for backward compatibility.
+  if (path === '/social/oauth/callback' && request.method === 'GET') return await socialOAuthCallback(request, env, url);
+  if (path === '/social/whatsapp/launch' && request.method === 'GET') return await socialWhatsAppLaunch(env, url);
+  if (path === '/social/whatsapp/complete' && request.method === 'POST') return await socialWhatsAppComplete(request, env, url);
+  const device = await requireSocialDevice(request, env, path === '/social/oauth/start' || path === '/social/connections');
+  if (device instanceof Response) return device;
+  if (path === '/social/oauth/start' && request.method === 'POST') {
+    let body; try { body = await request.json(); } catch { return errorResponse('Invalid JSON body.', 400); }
+    return await socialOAuthStart(env, url, device, body || {});
+  }
+  if (path === '/social/connections' && request.method === 'GET') return await socialConnections(env, device);
+  if (path === '/social/disconnect' && request.method === 'POST') {
+    let body; try { body = await request.json(); } catch { return errorResponse('Invalid JSON body.', 400); }
+    return await socialDisconnect(env, device, String(body.platform || '').toLowerCase());
+  }
+  return errorResponse('Unknown social account endpoint.', 404);
+}
+
+const POSTPROXY_BASE = 'https://api.postproxy.dev';
+const POSTPROXY_PLATFORMS = new Set(['facebook','instagram','tiktok','linkedin','youtube','twitter','threads','pinterest','whatsapp','telegram','bluesky']);
+
+async function postproxyFetch(token, path, options = {}) {
+  const headers = new Headers(options.headers || {});
+  headers.set('Authorization', 'Bearer ' + token);
+  headers.set('Accept', 'application/json');
+  if (options.body !== undefined) headers.set('Content-Type', 'application/json');
+  const response = await fetch(POSTPROXY_BASE + path, {
+    method: options.method || 'GET',
+    headers,
+    body: options.body === undefined ? undefined : JSON.stringify(options.body),
+  });
+  const raw = await response.text();
+  let data = {};
+  try { data = raw ? JSON.parse(raw) : {}; } catch { data = { message: raw.slice(0, 300) }; }
+  if (!response.ok) {
+    const details = data.error || data.message || (Array.isArray(data.errors) ? data.errors.join(', ') : '') || ('Postproxy returned HTTP ' + response.status);
+    throw new Error(String(details).slice(0, 280));
+  }
+  return data;
+}
+
+async function savePostproxyTenant(env, device, tenant) {
+  await env.SOCIAL_KV.put('postproxy:tenant:' + device.id, JSON.stringify(await socialEncrypt(env, tenant)));
+}
+
+async function getPostproxyTenant(env, device) {
+  const encrypted = await env.SOCIAL_KV.get('postproxy:tenant:' + device.id, 'json');
+  return encrypted ? await socialDecrypt(env, encrypted) : null;
+}
+
+async function ensurePostproxyTenant(env, device) {
+  let tenant = await getPostproxyTenant(env, device) || { groupId: null, keyId: null, scopedKey: null };
+  if (!tenant.groupId) {
+    const group = await postproxyFetch(env.POSTPROXY_API_KEY, '/api/profile_groups', {
+      method: 'POST',
+      headers: { 'Idempotency-Key': 'social-manager-group-' + device.id },
+      body: { profile_group: { name: 'Social Manager ' + device.id.slice(-8) } },
+    });
+    tenant.groupId = group.id || (group.data && group.data.id) || (group.profile_group && group.profile_group.id);
+    if (!tenant.groupId) throw new Error('Postproxy created a customer group but did not return its ID.');
+    await savePostproxyTenant(env, device, tenant);
+  }
+  if (!tenant.scopedKey) {
+    const key = await postproxyFetch(env.POSTPROXY_API_KEY, '/api/api_keys', {
+      method: 'POST',
+      headers: { 'Idempotency-Key': 'social-manager-key-' + device.id },
+      body: { name: 'Social Manager ' + device.id.slice(-8), profile_group_id: tenant.groupId },
+    });
+    tenant.keyId = key.id || (key.data && key.data.id) || null;
+    tenant.scopedKey = key.token || (key.data && key.data.token) || null;
+    if (!tenant.scopedKey) throw new Error('Postproxy did not return the customer-scoped API key.');
+    await savePostproxyTenant(env, device, tenant);
+  }
+  return tenant;
+}
+
+async function postproxyProfiles(tenant) {
+  const result = await postproxyFetch(tenant.scopedKey, '/api/profiles');
+  return Array.isArray(result.data) ? result.data : (Array.isArray(result.profiles) ? result.profiles : []);
+}
+
+async function handlePostproxyRoute(request, env, url, device) {
+  const path = url.pathname;
+  let body = {};
+  if (request.method === 'POST') {
+    try { body = await request.json(); } catch { return errorResponse('Invalid JSON body.', 400); }
+  }
+  try {
+    if (path === '/social/postproxy/bootstrap' && request.method === 'POST') {
+      const tenant = await ensurePostproxyTenant(env, device);
+      return jsonResponse({ success: true, tenantReady: true, profileGroupId: tenant.groupId });
+    }
+
+    const tenant = await ensurePostproxyTenant(env, device);
+
+    if (path === '/social/postproxy/profiles' && request.method === 'GET') {
+      const profiles = await postproxyProfiles(tenant);
+      return jsonResponse({ success: true, profiles: profiles.map(p => ({
+        id: p.id, platform: p.platform, username: p.username || null,
+        name: p.name || p.display_name || null, avatar_url: p.avatar_url || p.profile_picture_url || null,
+        status: p.status || 'active', profile_group_id: p.profile_group_id || tenant.groupId,
+      })) });
+    }
+
+    if (path === '/social/postproxy/connect' && request.method === 'POST') {
+      const platform = String(body.platform || '').toLowerCase();
+      if (!POSTPROXY_PLATFORMS.has(platform)) return errorResponse('That platform is not supported by this connection flow.', 400);
+      const ticket = socialRandom(40);
+      const redirectUrl = url.origin + '/social/postproxy/callback?ticket=' + encodeURIComponent(ticket);
+      await env.SOCIAL_KV.put('postproxy:ticket:' + ticket, JSON.stringify({ deviceId: device.id, createdAt: Date.now() }), { expirationTtl: 1800 });
+      // Leave WhatsApp onboarding unspecified so Postproxy can present its supported setup choices.
+      const payload = { platform, redirect_url: redirectUrl };
+      const result = await postproxyFetch(tenant.scopedKey, '/api/profile_groups/' + encodeURIComponent(tenant.groupId) + '/initialize_connection', { method: 'POST', body: payload });
+      const connectUrl = result.url || (result.data && result.data.url);
+      if (!connectUrl) throw new Error('Postproxy did not return a connection URL.');
+      return jsonResponse({ success: true, url: connectUrl });
+    }
+
+    if (path === '/social/postproxy/disconnect' && request.method === 'POST') {
+      const profileId = String(body.profileId || '');
+      if (!profileId) return errorResponse('Choose a connected account to disconnect.', 400);
+      const profiles = await postproxyProfiles(tenant);
+      if (!profiles.some(p => String(p.id) === profileId)) return errorResponse('That profile does not belong to this customer.', 404);
+      const result = await postproxyFetch(tenant.scopedKey, '/api/profiles/' + encodeURIComponent(profileId), { method: 'DELETE' });
+      return jsonResponse({ success: true, result });
+    }
+
+    if (path === '/social/postproxy/publish' && request.method === 'POST') {
+      const text = String(body.text || '').trim();
+      const profileIds = Array.isArray(body.profileIds) ? body.profileIds.map(String).filter(Boolean) : [];
+      const mediaUrl = String(body.mediaUrl || '').trim();
+      const scheduledAt = String(body.scheduledAt || '').trim();
+      if (!text && !mediaUrl) return errorResponse('Add post text or a media URL.', 400);
+      if (!profileIds.length) return errorResponse('Select at least one connected social account.', 400);
+      const profiles = await postproxyProfiles(tenant);
+      const allowed = new Set(profiles.map(p => String(p.id)));
+      if (profileIds.some(id => !allowed.has(id))) return errorResponse('One or more selected accounts are not connected to this customer.', 403);
+      const platforms = profileIds.map(id => profiles.find(p => String(p.id) === id)).filter(Boolean).map(p => p.platform);
+      if (platforms.some(p => ['instagram','tiktok','youtube'].includes(p)) && !mediaUrl) {
+        return errorResponse('Instagram, TikTok and YouTube posts require a public image or video URL.', 400);
+      }
+      const post = { body: text };
+      if (scheduledAt) {
+        const d = new Date(scheduledAt);
+        if (isNaN(d.getTime()) || d.getTime() <= Date.now()) return errorResponse('Choose a valid future scheduling time.', 400);
+        post.scheduled_at = d.toISOString();
+      }
+      const payload = { post, profiles: profileIds, profile_group_id: tenant.groupId };
+      if (mediaUrl) payload.media = [mediaUrl];
+      const result = await postproxyFetch(tenant.scopedKey, '/api/posts', { method: 'POST', body: payload });
+      return jsonResponse({ success: true, post: result });
+    }
+
+    if (path === '/social/postproxy/comments' && request.method === 'GET') {
+      const profileId = String(url.searchParams.get('profile_id') || '');
+      let query = '/api/comments?per_page=50&page=1';
+      if (profileId) {
+        const profiles = await postproxyProfiles(tenant);
+        if (!profiles.some(p => String(p.id) === profileId)) return errorResponse('That profile does not belong to this customer.', 404);
+        query += '&profiles=' + encodeURIComponent(profileId);
+      }
+      const result = await postproxyFetch(tenant.scopedKey, query);
+      return jsonResponse({ success: true, comments: Array.isArray(result.data) ? result.data : [] });
+    }
+
+    if (path === '/social/postproxy/comments/reply' && request.method === 'POST') {
+      const profileId = String(body.profileId || ''), postId = String(body.postId || ''), commentId = String(body.commentId || ''), text = String(body.text || '').trim();
+      if (!profileId || !postId || !commentId || !text) return errorResponse('Profile, post, comment and reply text are required.', 400);
+      const profiles = await postproxyProfiles(tenant);
+      if (!profiles.some(p => String(p.id) === profileId)) return errorResponse('That profile does not belong to this customer.', 404);
+      const result = await postproxyFetch(tenant.scopedKey, '/api/posts/' + encodeURIComponent(postId) + '/comments?profile_id=' + encodeURIComponent(profileId), {
+        method: 'POST', body: { body: text, parent_id: commentId },
+      });
+      return jsonResponse({ success: true, reply: result });
+    }
+
+    if (path === '/social/postproxy/chats' && request.method === 'GET') {
+      const profileId = String(url.searchParams.get('profile_id') || '');
+      const profiles = await postproxyProfiles(tenant);
+      if (!profiles.some(p => String(p.id) === profileId)) return errorResponse('Choose a connected profile owned by this customer.', 404);
+      const result = await postproxyFetch(tenant.scopedKey, '/api/profiles/' + encodeURIComponent(profileId) + '/chats?per_page=50&page=1');
+      return jsonResponse({ success: true, chats: Array.isArray(result.data) ? result.data : [] });
+    }
+
+    if (path === '/social/postproxy/messages' && request.method === 'GET') {
+      const chatId = String(url.searchParams.get('chat_id') || '');
+      if (!chatId) return errorResponse('Choose a conversation.', 400);
+      const result = await postproxyFetch(tenant.scopedKey, '/api/chats/' + encodeURIComponent(chatId) + '/messages?per_page=50&page=1');
+      return jsonResponse({ success: true, messages: Array.isArray(result.data) ? result.data : [] });
+    }
+
+    if (path === '/social/postproxy/messages' && request.method === 'POST') {
+      const chatId = String(body.chatId || ''), text = String(body.text || '').trim();
+      if (!chatId || !text) return errorResponse('Conversation and message text are required.', 400);
+      const result = await postproxyFetch(tenant.scopedKey, '/api/chats/' + encodeURIComponent(chatId) + '/messages', { method: 'POST', body: { body: text } });
+      return jsonResponse({ success: true, message: result });
+    }
+
+    return errorResponse('Unknown Postproxy endpoint.', 404);
+  } catch (error) {
+    console.error('[Postproxy]', path, error?.message || error);
+    return errorResponse(String(error?.message || 'Postproxy request failed.').slice(0, 260), 502);
+  }
+}
+
+async function postproxyOAuthCallback(env, url) {
+  const ticket = String(url.searchParams.get('ticket') || '');
+  if (!ticket || !/^[A-Za-z0-9_-]{30,80}$/.test(ticket)) return socialCallbackPage(false, 'This connection link is invalid or has expired. Return to Social Manager AI and try again.');
+  const raw = await env.SOCIAL_KV.get('postproxy:ticket:' + ticket);
+  if (!raw) return socialCallbackPage(false, 'This connection session has expired. Return to Social Manager AI and connect again.');
+  await env.SOCIAL_KV.delete('postproxy:ticket:' + ticket);
+  let ticketData;
+  try { ticketData = JSON.parse(raw); } catch { return socialCallbackPage(false, 'The connection session could not be verified.'); }
+  if (url.searchParams.get('failure') === 'true') {
+    return socialCallbackPage(false, 'The social platform did not complete the connection (' + String(url.searchParams.get('error_code') || 'cancelled') + '). You can return to the app and try again.');
+  }
+  const profileId = String(url.searchParams.get('id') || '');
+  if (!profileId) return socialCallbackPage(false, 'The provider returned without a profile ID. Return to the app and refresh your connections.');
+  const encrypted = await env.SOCIAL_KV.get('postproxy:tenant:' + ticketData.deviceId, 'json');
+  if (!encrypted) return socialCallbackPage(false, 'The customer connection record was not found. Return to the app and try again.');
+  try {
+    const tenant = await socialDecrypt(env, encrypted);
+    const profiles = await postproxyProfiles(tenant);
+    const profile = profiles.find(p => String(p.id) === profileId);
+    if (!profile) return socialCallbackPage(false, 'The provider returned, but the new profile is not available yet. Reopen Socials in the app and refresh.');
+    return socialCallbackPage(true, (profile.name || profile.username || profile.platform || 'Your social profile') + ' is now connected to Social Manager AI.');
+  } catch (error) {
+    console.error('[Postproxy callback verification]', error?.message || error);
+    return socialCallbackPage(false, 'The account authorization finished, but verification failed. Return to the app and refresh.');
+  }
+}
+
+async function requireSocialDevice(request, env, allowRegister) {
+  const deviceId = String(request.headers.get('X-SM-Device') || '');
+  const deviceKey = String(request.headers.get('X-SM-Device-Key') || '');
+  if (!SOCIAL_DEVICE_RE.test(deviceId) || deviceKey.length < 32 || deviceKey.length > 256) {
+    return errorResponse('This app installation is not identified. Restart Social Manager AI and try again.', 401);
+  }
+  const keyHash = await socialSha256(deviceKey);
+  const recordKey = `device:${deviceId}`;
+  const existing = await env.SOCIAL_KV.get(recordKey, 'json');
+  if (!existing) {
+    if (!allowRegister) return errorResponse('This app installation has not been registered. Tap Connect again.', 401);
+    await env.SOCIAL_KV.put(recordKey, JSON.stringify({ keyHash, createdAt: Date.now() }));
+  } else if (existing.keyHash !== keyHash) {
+    return errorResponse('This app installation could not be verified.', 403);
+  }
+  return { id: deviceId, keyHash };
+}
+
+async function socialOAuthStart(env, url, device, body) {
+  const platform = String(body.platform || '').toLowerCase();
+  const redirectUri = `${url.origin}/social/oauth/callback`;
+  const state = socialRandom(32);
+  const entry = { platform, deviceId: device.id, deviceHash: device.keyHash, redirectUri, createdAt: Date.now() };
+  let authorizeUrl = '';
+
+  if (platform === 'instagram') {
+    const clientId = env.INSTAGRAM_CLIENT_ID || env.META_APP_ID;
+    if (!clientId || !(env.INSTAGRAM_CLIENT_SECRET || env.META_APP_SECRET)) return socialMissingConfig('Instagram', 'INSTAGRAM_CLIENT_ID and INSTAGRAM_CLIENT_SECRET (or META credentials)');
+    const scopes = env.INSTAGRAM_SCOPES || 'instagram_business_basic,instagram_business_content_publish,instagram_business_manage_comments,instagram_business_manage_messages';
+    const q = new URLSearchParams({ client_id: clientId, redirect_uri: redirectUri, response_type: 'code', scope: scopes, state, enable_fb_login: '0', force_authentication: '1' });
+    authorizeUrl = `https://www.instagram.com/oauth/authorize?${q}`;
+  } else if (platform === 'facebook' || platform === 'messenger') {
+    if (!env.META_APP_ID || !env.META_APP_SECRET) return socialMissingConfig(platform, 'META_APP_ID and META_APP_SECRET');
+    const scopes = platform === 'messenger'
+      ? (env.FACEBOOK_MESSENGER_SCOPES || 'public_profile,pages_show_list,pages_read_engagement,pages_messaging,pages_manage_metadata')
+      : (env.FACEBOOK_SCOPES || 'public_profile,pages_show_list,pages_read_engagement,pages_manage_posts,pages_manage_engagement');
+    const q = new URLSearchParams({ client_id: env.META_APP_ID, redirect_uri: redirectUri, response_type: 'code', scope: scopes, state });
+    authorizeUrl = `https://www.facebook.com/${env.META_GRAPH_VERSION || SOCIAL_META_VERSION_DEFAULT}/dialog/oauth?${q}`;
+  } else if (platform === 'tiktok') {
+    if (!env.TIKTOK_CLIENT_KEY || !env.TIKTOK_CLIENT_SECRET) return socialMissingConfig('TikTok', 'TIKTOK_CLIENT_KEY and TIKTOK_CLIENT_SECRET');
+    const scopes = env.TIKTOK_SCOPES || 'user.info.basic,video.list,video.publish';
+    const q = new URLSearchParams({ client_key: env.TIKTOK_CLIENT_KEY, redirect_uri: redirectUri, response_type: 'code', scope: scopes, state });
+    authorizeUrl = `https://www.tiktok.com/v2/auth/authorize/?${q}`;
+  } else if (platform === 'youtube') {
+    if (!env.GOOGLE_CLIENT_ID || !env.GOOGLE_CLIENT_SECRET) return socialMissingConfig('YouTube', 'GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET');
+    const scopes = env.GOOGLE_YOUTUBE_SCOPES || 'openid email profile https://www.googleapis.com/auth/youtube.readonly https://www.googleapis.com/auth/youtube.upload';
+    const q = new URLSearchParams({ client_id: env.GOOGLE_CLIENT_ID, redirect_uri: redirectUri, response_type: 'code', scope: scopes, state, access_type: 'offline', prompt: 'consent', include_granted_scopes: 'true' });
+    authorizeUrl = `https://accounts.google.com/o/oauth2/v2/auth?${q}`;
+  } else if (platform === 'linkedin') {
+    if (!env.LINKEDIN_CLIENT_ID || !env.LINKEDIN_CLIENT_SECRET) return socialMissingConfig('LinkedIn', 'LINKEDIN_CLIENT_ID and LINKEDIN_CLIENT_SECRET');
+    const scopes = env.LINKEDIN_SCOPES || 'openid profile email w_member_social';
+    const q = new URLSearchParams({ response_type: 'code', client_id: env.LINKEDIN_CLIENT_ID, redirect_uri: redirectUri, state, scope: scopes });
+    authorizeUrl = `https://www.linkedin.com/oauth/v2/authorization?${q}`;
+  } else if (platform === 'x') {
+    if (!env.X_CLIENT_ID) return socialMissingConfig('X', 'X_CLIENT_ID (and X_CLIENT_SECRET when using a confidential client)');
+    const verifier = socialRandom(48);
+    const challenge = await socialBase64Url(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier)));
+    entry.codeVerifier = verifier;
+    const scopes = env.X_SCOPES || 'users.read tweet.read tweet.write offline.access';
+    const q = new URLSearchParams({ response_type: 'code', client_id: env.X_CLIENT_ID, redirect_uri: redirectUri, scope: scopes, state, code_challenge: challenge, code_challenge_method: 'S256' });
+    authorizeUrl = `https://twitter.com/i/oauth2/authorize?${q}`;
+  } else if (platform === 'whatsapp') {
+    if (!env.META_APP_ID || !env.META_APP_SECRET || !env.META_WHATSAPP_CONFIG_ID) return socialMissingConfig('WhatsApp Business', 'META_APP_ID, META_APP_SECRET and META_WHATSAPP_CONFIG_ID');
+    const ticket = socialRandom(36);
+    await env.SOCIAL_KV.put(`wa_ticket:${ticket}`, JSON.stringify({ deviceId: device.id, deviceHash: device.keyHash, createdAt: Date.now() }), { expirationTtl: 600 });
+    authorizeUrl = `${url.origin}/social/whatsapp/launch?ticket=${encodeURIComponent(ticket)}`;
+  } else {
+    return errorResponse('This social platform is not supported.', 400);
+  }
+
+  if (platform !== 'whatsapp') {
+    await env.SOCIAL_KV.put(`oauth_state:${state}`, JSON.stringify(entry), { expirationTtl: 600 });
+  }
+  return jsonResponse({ success: true, platform, authorizeUrl, redirectUri, expiresIn: 600 });
+}
+
+function socialMissingConfig(platform, names) {
+  return errorResponse(`${platform} login is not configured. Add ${names} as Worker variables/secrets, then try again.`, 503);
+}
+
+async function socialOAuthCallback(request, env, url) {
+  const code = url.searchParams.get('code');
+  const state = url.searchParams.get('state');
+  const providerError = url.searchParams.get('error_description') || url.searchParams.get('error');
+  if (providerError) return socialCallbackPage(false, `The platform did not authorize this connection: ${providerError}`);
+  if (!code || !state) return socialCallbackPage(false, 'The platform did not return an authorization code. Please try Connect again.');
+
+  const stateKey = `oauth_state:${state}`;
+  const pending = await env.SOCIAL_KV.get(stateKey, 'json');
+  if (!pending || Date.now() - Number(pending.createdAt || 0) > 600000) return socialCallbackPage(false, 'This sign-in request expired. Return to the app and try Connect again.');
+  await env.SOCIAL_KV.delete(stateKey);
+  const device = await env.SOCIAL_KV.get(`device:${pending.deviceId}`, 'json');
+  if (!device || device.keyHash !== pending.deviceHash) return socialCallbackPage(false, 'The app installation could not be verified.');
+
+  try {
+    const account = await socialExchangeCode(env, pending, code, url.origin);
+    account.platform = pending.platform;
+    account.connectedAt = new Date().toISOString();
+    account.needsReauth = false;
+    const encrypted = await socialEncrypt(env, account);
+    await env.SOCIAL_KV.put(`connection:${pending.deviceId}:${pending.platform}`, JSON.stringify(encrypted));
+    return socialCallbackPage(true, `${account.platformLabel || pending.platform} account connected${account.profile?.username ? ` as @${account.profile.username}` : account.profile?.name ? ` as ${account.profile.name}` : ''}. Return to Social Manager AI.`);
+  } catch (error) {
+    console.error(`[Social OAuth] ${pending.platform} exchange failed:`, error?.message || error);
+    return socialCallbackPage(false, `Could not complete ${pending.platform} login. ${String(error?.message || 'Please check the app permissions and try again.').slice(0, 220)}`);
+  }
+}
+
+async function socialExchangeCode(env, pending, code, origin) {
+  const platform = pending.platform;
+  const redirectUri = pending.redirectUri;
+  let tokenData = null, profile = {}, extra = {};
+  if (platform === 'instagram') {
+    const clientId = env.INSTAGRAM_CLIENT_ID || env.META_APP_ID;
+    const clientSecret = env.INSTAGRAM_CLIENT_SECRET || env.META_APP_SECRET;
+    const shortToken = await socialForm('https://api.instagram.com/oauth/access_token', { client_id: clientId, client_secret: clientSecret, grant_type: 'authorization_code', redirect_uri: redirectUri, code });
+    const longUrl = new URL('https://graph.instagram.com/access_token');
+    longUrl.search = new URLSearchParams({ grant_type: 'ig_exchange_token', client_secret: clientSecret, access_token: shortToken.access_token }).toString();
+    tokenData = await socialJsonFetch(longUrl.toString());
+    const access = tokenData.access_token || shortToken.access_token;
+    profile = await socialJsonFetch(`https://graph.instagram.com/me?fields=user_id,username,account_type&access_token=${encodeURIComponent(access)}`);
+    tokenData.access_token = access;
+    tokenData.expires_in = Number(tokenData.expires_in || shortToken.expires_in || 5184000);
+  } else if (platform === 'facebook' || platform === 'messenger') {
+    const version = env.META_GRAPH_VERSION || SOCIAL_META_VERSION_DEFAULT;
+    const tokenUrl = new URL(`https://graph.facebook.com/${version}/oauth/access_token`);
+    tokenUrl.search = new URLSearchParams({ client_id: env.META_APP_ID, client_secret: env.META_APP_SECRET, redirect_uri: redirectUri, code }).toString();
+    tokenData = await socialJsonFetch(tokenUrl.toString());
+    // Exchange for a long-lived user token when Meta permits it.
+    try {
+      const longUrl = new URL(`https://graph.facebook.com/${version}/oauth/access_token`);
+      longUrl.search = new URLSearchParams({ grant_type: 'fb_exchange_token', client_id: env.META_APP_ID, client_secret: env.META_APP_SECRET, fb_exchange_token: tokenData.access_token }).toString();
+      const longToken = await socialJsonFetch(longUrl.toString());
+      if (longToken.access_token) tokenData = longToken;
+    } catch (e) { console.warn('[Social OAuth] Could not exchange long-lived Meta token:', e?.message || e); }
+    profile = await socialJsonFetch(`https://graph.facebook.com/${version}/me?fields=id,name,picture.type(large)&access_token=${encodeURIComponent(tokenData.access_token)}`);
+    try {
+      const pages = await socialJsonFetch(`https://graph.facebook.com/${version}/me/accounts?fields=id,name,access_token,category,tasks&access_token=${encodeURIComponent(tokenData.access_token)}`);
+      extra.pages = (pages.data || []).map(p => ({ id: p.id, name: p.name, category: p.category || '', tasks: p.tasks || [], access_token: p.access_token }));
+    } catch (e) { extra.pages = []; extra.pageLookupWarning = 'Page access could not be read. Check pages_show_list permission.'; }
+    tokenData.expires_in = Number(tokenData.expires_in || 5184000);
+  } else if (platform === 'tiktok') {
+    tokenData = await socialForm('https://open.tiktokapis.com/v2/oauth/token/', { client_key: env.TIKTOK_CLIENT_KEY, client_secret: env.TIKTOK_CLIENT_SECRET, code, grant_type: 'authorization_code', redirect_uri: redirectUri });
+    if (tokenData.error && tokenData.error !== 'ok') throw new Error(tokenData.error_description || tokenData.error);
+    const access = tokenData.access_token || tokenData.data?.access_token;
+    profile = await socialJsonFetch('https://open.tiktokapis.com/v2/user/info/?fields=open_id,display_name,avatar_url', { headers: { Authorization: `Bearer ${access}` } });
+    profile = profile.data?.user || profile.user || profile;
+    if (tokenData.data) tokenData = tokenData.data;
+  } else if (platform === 'youtube') {
+    tokenData = await socialForm('https://oauth2.googleapis.com/token', { code, client_id: env.GOOGLE_CLIENT_ID, client_secret: env.GOOGLE_CLIENT_SECRET, redirect_uri: redirectUri, grant_type: 'authorization_code' });
+    profile = await socialJsonFetch('https://www.googleapis.com/youtube/v3/channels?part=snippet&mine=true', { headers: { Authorization: `Bearer ${tokenData.access_token}` } });
+    const channel = profile.items?.[0];
+    profile = channel ? { id: channel.id, name: channel.snippet?.title, avatar: channel.snippet?.thumbnails?.default?.url } : { name: 'YouTube account authorized' };
+  } else if (platform === 'linkedin') {
+    tokenData = await socialForm('https://www.linkedin.com/oauth/v2/accessToken', { grant_type: 'authorization_code', code, client_id: env.LINKEDIN_CLIENT_ID, client_secret: env.LINKEDIN_CLIENT_SECRET, redirect_uri: redirectUri });
+    profile = await socialJsonFetch('https://api.linkedin.com/v2/userinfo', { headers: { Authorization: `Bearer ${tokenData.access_token}` } });
+  } else if (platform === 'x') {
+    const fields = { grant_type: 'authorization_code', code, redirect_uri: redirectUri, code_verifier: pending.codeVerifier, client_id: env.X_CLIENT_ID };
+    const headers = {};
+    if (env.X_CLIENT_SECRET) headers.Authorization = `Basic ${btoa(`${env.X_CLIENT_ID}:${env.X_CLIENT_SECRET}`)}`;
+    tokenData = await socialForm('https://api.x.com/2/oauth2/token', fields, headers);
+    profile = await socialJsonFetch('https://api.x.com/2/users/me?user.fields=profile_image_url,username,name', { headers: { Authorization: `Bearer ${tokenData.access_token}` } });
+    profile = profile.data || profile;
+  } else {
+    throw new Error('Unsupported OAuth platform.');
+  }
+
+  const accessToken = tokenData.access_token;
+  if (!accessToken) throw new Error('The platform did not return an access token.');
+  const now = Date.now();
+  return {
+    platform, platformLabel: socialPlatformLabel(platform),
+    accessToken, refreshToken: tokenData.refresh_token || null,
+    tokenType: tokenData.token_type || 'Bearer',
+    scope: tokenData.scope || tokenData.scopes || null,
+    expiresAt: tokenData.expires_in ? now + Number(tokenData.expires_in) * 1000 : null,
+    refreshExpiresAt: tokenData.refresh_expires_in ? now + Number(tokenData.refresh_expires_in) * 1000 : null,
+    profile: socialNormalizeProfile(platform, profile), extra
+  };
+}
+
+async function socialWhatsAppLaunch(env, url) {
+  const ticket = url.searchParams.get('ticket') || '';
+  const pending = await env.SOCIAL_KV.get(`wa_ticket:${ticket}`, 'json');
+  if (!pending || Date.now() - Number(pending.createdAt || 0) > 600000) return new Response('This WhatsApp connection request expired. Return to the app and try again.', { status: 410, headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
+  const appId = String(env.META_APP_ID || '');
+  const configId = String(env.META_WHATSAPP_CONFIG_ID || '');
+  const version = String(env.META_GRAPH_VERSION || SOCIAL_META_VERSION_DEFAULT);
+  const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Connect WhatsApp Business</title><style>body{margin:0;background:#0b1220;color:#f5f7fb;font:16px Arial,sans-serif;display:grid;min-height:100vh;place-items:center}.card{width:min(88%,420px);background:#142238;border:1px solid #2b405a;border-radius:22px;padding:26px;text-align:center}button{background:#087f5b;color:white;border:0;border-radius:13px;padding:15px 22px;font-weight:bold;font-size:15px;width:100%}p{color:#aebed0;line-height:1.5}#status{margin-top:18px;font-size:13px}</style></head><body><div class="card"><h2>Connect WhatsApp Business</h2><p>Continue to Meta to choose your business, WhatsApp account and phone number. Approve the requested access to finish connecting.</p><button id="connect">Continue with Meta</button><div id="status">Your account credentials are entered only on Meta.</div></div><script async defer crossorigin="anonymous" src="https://connect.facebook.net/en_US/sdk.js"></script><script>
+window.fbAsyncInit=function(){FB.init({appId:${JSON.stringify(appId)},cookie:true,xfbml:false,version:${JSON.stringify(version)}});};
+var signupData={};window.addEventListener('message',function(event){if(!/facebook\.com$/.test(new URL(event.origin).hostname))return;var d=event.data;if(d&&d.type==='WA_EMBEDDED_SIGNUP'){try{signupData=typeof d.data==='string'?JSON.parse(d.data):d.data||{};}catch(e){signupData={};}}});
+document.getElementById('connect').onclick=function(){var s=document.getElementById('status');s.textContent='Opening Meta sign-in...';if(!window.FB){s.textContent='Meta login did not load. Check your internet connection.';return;}FB.login(function(response){var code=response&&response.authResponse&&response.authResponse.code;if(!code){s.textContent='Meta sign-in was cancelled or did not return an authorization code.';return;}s.textContent='Finishing WhatsApp setup...';fetch('/social/whatsapp/complete',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ticket:${JSON.stringify(ticket)},code:code,sessionInfo:signupData})}).then(function(r){return r.text().then(function(t){var j;try{j=JSON.parse(t)}catch(e){throw new Error(t.slice(0,200))}if(!r.ok||!j.success)throw new Error(j.error||'Connection failed');return j;});}).then(function(){s.textContent='WhatsApp Business connected. Return to Social Manager AI.';document.getElementById('connect').style.display='none';}).catch(function(e){s.textContent='Could not finish setup: '+e.message;});},{config_id:${JSON.stringify(configId)},auth_type:'rerequest',response_type:'code',override_default_response_type:true,extras:{setup:{}}});};
+</script></body></html>`;
+  return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' } });
+}
+
+async function socialWhatsAppComplete(request, env, url) {
+  let body; try { body = await request.json(); } catch { return errorResponse('Invalid signup response.', 400); }
+  const ticket = String(body.ticket || '');
+  const pending = await env.SOCIAL_KV.get(`wa_ticket:${ticket}`, 'json');
+  if (!pending || Date.now() - Number(pending.createdAt || 0) > 600000) return errorResponse('This WhatsApp signup request expired. Start again from the app.', 410);
+  await env.SOCIAL_KV.delete(`wa_ticket:${ticket}`);
+  const device = await env.SOCIAL_KV.get(`device:${pending.deviceId}`, 'json');
+  if (!device || device.keyHash !== pending.deviceHash) return errorResponse('The app installation could not be verified.', 403);
+  try {
+    const version = env.META_GRAPH_VERSION || SOCIAL_META_VERSION_DEFAULT;
+    const tokenUrl = new URL(`https://graph.facebook.com/${version}/oauth/access_token`);
+    tokenUrl.search = new URLSearchParams({ client_id: env.META_APP_ID, client_secret: env.META_APP_SECRET, code: String(body.code || '') }).toString();
+    const tokenData = await socialJsonFetch(tokenUrl.toString());
+    if (!tokenData.access_token) throw new Error('Meta did not return a WhatsApp access token.');
+    const info = body.sessionInfo || {};
+    const wabaId = info.waba_id || info.wabaId || info.whatsapp_business_account_id || null;
+    const phoneNumberId = info.phone_number_id || info.phoneNumberId || null;
+    const account = { platform:'whatsapp', platformLabel:'WhatsApp Business', accessToken:tokenData.access_token, refreshToken:null, tokenType:'Bearer', scope:'whatsapp_business_management,whatsapp_business_messaging', expiresAt:tokenData.expires_in ? Date.now()+Number(tokenData.expires_in)*1000 : null, profile:{ id:wabaId, name:'WhatsApp Business', username:null, avatar:null }, extra:{ wabaId, phoneNumberId, businessId:info.business_id||info.businessId||null, sessionInfo:info }, connectedAt:new Date().toISOString(), needsReauth:false };
+    await env.SOCIAL_KV.put(`connection:${pending.deviceId}:whatsapp`, JSON.stringify(await socialEncrypt(env, account)));
+    return jsonResponse({ success:true, connected:true, platform:'whatsapp', profile:account.profile });
+  } catch (error) {
+    console.error('[Social OAuth] WhatsApp signup failed:', error?.message || error);
+    return errorResponse(`WhatsApp setup failed: ${String(error?.message || 'Meta authorization failed').slice(0,220)}`, 400);
+  }
+}
+
+async function socialConnections(env, device) {
+  const platforms = ['instagram','facebook','messenger','tiktok','whatsapp','youtube','linkedin','x'];
+  const connections = [];
+  for (const platform of platforms) {
+    const encrypted = await env.SOCIAL_KV.get(`connection:${device.id}:${platform}`, 'json');
+    if (!encrypted) continue;
+    try {
+      let record = await socialDecrypt(env, encrypted);
+      const refreshed = await socialMaybeRefresh(env, platform, record);
+      record = refreshed.record;
+      if (refreshed.changed) await env.SOCIAL_KV.put(`connection:${device.id}:${platform}`, JSON.stringify(await socialEncrypt(env, record)));
+      connections.push({ platform, platformLabel:record.platformLabel || socialPlatformLabel(platform), profile:record.profile || {}, scopes:record.scope || null, connectedAt:record.connectedAt || null, expiresAt:record.expiresAt || null, needsReauth:!!record.needsReauth, pages:(record.extra?.pages || []).map(p => ({id:p.id,name:p.name,category:p.category,tasks:p.tasks})), whatsapp: platform === 'whatsapp' ? { wabaId:record.extra?.wabaId || null, phoneNumberId:record.extra?.phoneNumberId || null, businessId:record.extra?.businessId || null } : undefined });
+    } catch (e) { connections.push({ platform, platformLabel:socialPlatformLabel(platform), needsReauth:true, error:'Saved connection could not be read. Reconnect this account.' }); }
+  }
+  return jsonResponse({ success:true, connections });
+}
+
+async function socialMaybeRefresh(env, platform, record) {
+  const now = Date.now();
+  const remaining = record.expiresAt ? Number(record.expiresAt) - now : null;
+  const thresholds = { instagram:30*86400000, tiktok:7*86400000, youtube:7*86400000, linkedin:7*86400000, x:7*86400000, facebook:2*86400000, messenger:2*86400000, whatsapp:2*86400000 };
+  if (remaining === null || remaining > (thresholds[platform] || 0)) return {record,changed:false};
+  try {
+    let token = null;
+    if (platform === 'instagram' && remaining > 0) {
+      const u = new URL('https://graph.instagram.com/refresh_access_token');
+      u.search = new URLSearchParams({ grant_type:'ig_refresh_token', access_token:record.accessToken }).toString();
+      token = await socialJsonFetch(u.toString());
+    } else if (platform === 'tiktok' && record.refreshToken) {
+      const result = await socialForm('https://open.tiktokapis.com/v2/oauth/token/', { client_key:env.TIKTOK_CLIENT_KEY, client_secret:env.TIKTOK_CLIENT_SECRET, grant_type:'refresh_token', refresh_token:record.refreshToken });
+      token = result.data || result;
+    } else if (platform === 'youtube' && record.refreshToken) {
+      token = await socialForm('https://oauth2.googleapis.com/token', { client_id:env.GOOGLE_CLIENT_ID, client_secret:env.GOOGLE_CLIENT_SECRET, grant_type:'refresh_token', refresh_token:record.refreshToken });
+    } else if (platform === 'linkedin' && record.refreshToken && env.LINKEDIN_CLIENT_ID && env.LINKEDIN_CLIENT_SECRET) {
+      token = await socialForm('https://www.linkedin.com/oauth/v2/accessToken', { client_id:env.LINKEDIN_CLIENT_ID, client_secret:env.LINKEDIN_CLIENT_SECRET, grant_type:'refresh_token', refresh_token:record.refreshToken });
+    } else if (platform === 'x' && record.refreshToken) {
+      const fields = { grant_type:'refresh_token', refresh_token:record.refreshToken, client_id:env.X_CLIENT_ID };
+      const headers = {}; if (env.X_CLIENT_SECRET) headers.Authorization = `Basic ${btoa(`${env.X_CLIENT_ID}:${env.X_CLIENT_SECRET}`)}`;
+      token = await socialForm('https://api.x.com/2/oauth2/token', fields, headers);
+    }
+    if (token && token.access_token) {
+      record.accessToken = token.access_token;
+      if (token.refresh_token) record.refreshToken = token.refresh_token;
+      if (token.scope) record.scope = token.scope;
+      record.expiresAt = now + Number(token.expires_in || 3600) * 1000;
+      record.needsReauth = false;
+      return {record,changed:true};
+    }
+    if (remaining <= 0) { record.needsReauth = true; return {record,changed:true}; }
+    return {record,changed:false};
+  } catch (error) {
+    console.warn(`[Social OAuth] ${platform} token refresh failed:`, error?.message || error);
+    if (remaining <= 0) { record.needsReauth = true; return {record,changed:true}; }
+    return {record,changed:false};
+  }
+}
+
+async function socialDisconnect(env, device, platform) {
+  const allowed = ['instagram','facebook','messenger','tiktok','whatsapp','youtube','linkedin','x'];
+  if (!allowed.includes(platform)) return errorResponse('Unknown social platform.', 400);
+  await env.SOCIAL_KV.delete(`connection:${device.id}:${platform}`);
+  return jsonResponse({ success:true, disconnected:true, platform });
+}
+
+function socialNormalizeProfile(platform, data) {
+  if (platform === 'instagram') return { id:data.user_id || data.id || null, username:data.username || null, name:data.username || 'Instagram Professional', avatar:null, accountType:data.account_type || null };
+  if (platform === 'facebook' || platform === 'messenger') return { id:data.id || null, name:data.name || 'Facebook account', username:null, avatar:data.picture?.data?.url || null };
+  if (platform === 'tiktok') return { id:data.open_id || null, name:data.display_name || 'TikTok account', username:data.display_name || null, avatar:data.avatar_url || null };
+  if (platform === 'youtube') return data;
+  if (platform === 'linkedin') return { id:data.sub || null, name:data.name || [data.given_name,data.family_name].filter(Boolean).join(' ') || 'LinkedIn member', username:data.email || null, avatar:data.picture || null };
+  if (platform === 'x') return { id:data.id || null, name:data.name || 'X account', username:data.username || null, avatar:data.profile_image_url || null };
+  return data || {};
+}
+
+function socialPlatformLabel(platform) {
+  return ({instagram:'Instagram',facebook:'Facebook',messenger:'Messenger',tiktok:'TikTok',whatsapp:'WhatsApp Business',youtube:'YouTube',linkedin:'LinkedIn',x:'X'})[platform] || platform;
+}
+
+async function socialForm(url, fields, extraHeaders = {}) {
+  const body = new URLSearchParams();
+  for (const [key,value] of Object.entries(fields)) if (value !== undefined && value !== null && value !== '') body.set(key, String(value));
+  return await socialJsonFetch(url, { method:'POST', headers:{ 'Content-Type':'application/x-www-form-urlencoded', ...extraHeaders }, body:body.toString() });
+}
+
+async function socialJsonFetch(url, options = {}) {
+  const response = await fetchWithTimeout(url, { ...options, headers:{ Accept:'application/json', ...(options.headers || {}) } }, 30000);
+  const raw = await response.text();
+  let data; try { data = raw ? JSON.parse(raw) : {}; } catch { throw new Error(`Provider returned HTTP ${response.status} with a non-JSON response: ${raw.slice(0,180)}`); }
+  if (!response.ok || data.error || data.errors || data.success === false) {
+    const detail = data.error_description || data.error?.message || data.error?.description || data.message || data.error || `HTTP ${response.status}`;
+    throw new Error(String(detail).slice(0,240));
+  }
+  return data;
+}
+
+async function socialSha256(value) {
+  const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(String(value)));
+  return Array.from(new Uint8Array(hash)).map(b=>b.toString(16).padStart(2,'0')).join('');
+}
+
+function socialRandom(length) {
+  const chars='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+  const bytes=new Uint8Array(length); crypto.getRandomValues(bytes);
+  let out=''; for (let i=0;i<bytes.length;i++) out += chars[bytes[i] % chars.length]; return out;
+}
+
+async function socialBase64Url(buffer) {
+  const bytes = new Uint8Array(buffer); let binary=''; for (const b of bytes) binary += String.fromCharCode(b);
+  return btoa(binary).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
+}
+
+async function socialEncrypt(env, value) {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(String(env.SOCIAL_ENCRYPTION_KEY)));
+  const key = await crypto.subtle.importKey('raw', digest, {name:'AES-GCM'}, false, ['encrypt']);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const plain = new TextEncoder().encode(JSON.stringify(value));
+  const cipher = await crypto.subtle.encrypt({name:'AES-GCM',iv}, key, plain);
+  return { v:1, iv:await socialBase64Url(iv), data:await socialBase64Url(cipher) };
+}
+
+async function socialDecrypt(env, encrypted) {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(String(env.SOCIAL_ENCRYPTION_KEY)));
+  const key = await crypto.subtle.importKey('raw', digest, {name:'AES-GCM'}, false, ['decrypt']);
+  const decode = s => Uint8Array.from(atob(String(s).replace(/-/g,'+').replace(/_/g,'/') + '='.repeat((4-String(s).length%4)%4)), c=>c.charCodeAt(0));
+  const plain = await crypto.subtle.decrypt({name:'AES-GCM',iv:decode(encrypted.iv)}, key, decode(encrypted.data));
+  return JSON.parse(new TextDecoder().decode(plain));
+}
+
+function socialCallbackPage(success, message) {
+  const color = success ? '#17c58b' : '#ff7c83';
+  const safe = String(message || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+  const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Social Manager AI</title><style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0b1220;color:#f6f8fb;font:16px Arial,sans-serif}.card{max-width:430px;margin:24px;padding:28px;border:1px solid #2b405a;border-radius:22px;background:#142238;text-align:center}h2{color:${color}}p{color:#b3c1d1;line-height:1.6}</style></head><body><div class="card"><h2>${success?'Account connected':'Connection not completed'}</h2><p>${safe}</p><p>You can close this page and return to Social Manager AI.</p></div></body></html>`;
+  return new Response(html, { status:200, headers:{'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store'} });
 }
