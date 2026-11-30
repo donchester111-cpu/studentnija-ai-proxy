@@ -1,5 +1,5 @@
 // ============================================================
-// StudentNija AI Proxy v18.1 – Multi-platform Publishing + Server-side Automation
+// StudentNija AI Proxy v18.2 – Automation Routes + Postproxy Existing-Group Reuse
 // v18 extends v17 with verified platform-specific fields, Bluesky thread publishing and strict format guards.
 // ============================================================
 
@@ -102,7 +102,7 @@ export default {
       return jsonResponse({
         success: true,
         service: 'StudentNija AI Proxy',
-        version: '18.1-automation-multiplatform',
+        version: '18.2-postproxy-group-reuse',
         status: 'online',
         timestamp: new Date().toISOString(),
         capabilities: {
@@ -113,6 +113,8 @@ export default {
           imageGeneration: Boolean(env.AI),
           webSearch: Boolean(env.TAVILY_API_KEY),
           urlReading: true,
+          automation: true,
+          mediaLibrary: Boolean(env.SOCIAL_MEDIA),
           fallbackRouting: true,
         },
         endpoints: ['/ai', '/chat', '/think', '/expert', '/vision', '/image', '/search', '/fetch-url', '/groq', '/gemini', '/github', '/health'],
@@ -1460,16 +1462,66 @@ async function getPostproxyTenant(env, device) {
   return encrypted ? await socialDecrypt(env, encrypted) : null;
 }
 
+// Postproxy creates the first profile group automatically when an account is
+// opened. Reuse that group instead of blindly creating another one for every
+// app installation. This prevents a one-group/trial plan from being consumed
+// by the app's own tenant bootstrap.
+async function postproxyListProfileGroups(token) {
+  const result = await postproxyFetch(token, '/api/profile_groups');
+  if (Array.isArray(result.data)) return result.data;
+  if (result.data && Array.isArray(result.data.data)) return result.data.data;
+  if (Array.isArray(result.profile_groups)) return result.profile_groups;
+  if (Array.isArray(result.groups)) return result.groups;
+  return [];
+}
+
+async function resolvePostproxyGroup(env, device) {
+  const token = env.POSTPROXY_API_KEY;
+  const groups = await postproxyListProfileGroups(token);
+  const wantedId = String(env.POSTPROXY_PROFILE_GROUP_ID || '').trim();
+  const legacyName = 'Social Manager ' + device.id.slice(-8);
+
+  if (wantedId) {
+    const explicit = groups.find(g => String(g && g.id || '') === wantedId);
+    if (explicit) return explicit;
+    // Also support an explicit group ID when the list response is scoped or
+    // omits group details, while still validating that the group exists.
+    const found = await postproxyFetch(token, '/api/profile_groups/' + encodeURIComponent(wantedId));
+    const group = found.data || found.profile_group || found;
+    if (group && group.id) return group;
+    throw new Error('POSTPROXY_PROFILE_GROUP_ID was set, but Postproxy could not find that profile group.');
+  }
+
+  const legacy = groups.find(g => String(g && g.name || '') === legacyName);
+  if (legacy && legacy.id) return legacy;
+
+  // In the usual single-user setup there is one default group containing the
+  // Facebook/YouTube profiles. Reuse it. If other groups exist, prefer the
+  // only populated group so existing connected accounts stay visible.
+  const populated = groups.filter(g => Number(g && g.profiles_count || 0) > 0);
+  if (populated.length === 1 && populated[0].id) return populated[0];
+  if (groups.length === 1 && groups[0] && groups[0].id) return groups[0];
+
+  if (groups.length === 0) {
+    const created = await postproxyFetch(token, '/api/profile_groups', {
+      method: 'POST',
+      headers: { 'Idempotency-Key': 'social-manager-group-' + device.id },
+      body: { profile_group: { name: legacyName } },
+    });
+    const group = created.id || (created.data && created.data.id) || (created.profile_group && created.profile_group.id)
+      ? (created.data && created.data.id ? created.data : (created.profile_group || created)) : null;
+    if (!group || !group.id) throw new Error('Postproxy did not return the ID of the newly created profile group.');
+    return group;
+  }
+
+  throw new Error('More than one Postproxy profile group exists. Set the Worker variable POSTPROXY_PROFILE_GROUP_ID to the group that contains this app’s Facebook and YouTube accounts. No additional group was created.');
+}
+
 async function ensurePostproxyTenant(env, device) {
   let tenant = await getPostproxyTenant(env, device) || { groupId: null, keyId: null, scopedKey: null };
   if (!tenant.groupId) {
-    const group = await postproxyFetch(env.POSTPROXY_API_KEY, '/api/profile_groups', {
-      method: 'POST',
-      headers: { 'Idempotency-Key': 'social-manager-group-' + device.id },
-      body: { profile_group: { name: 'Social Manager ' + device.id.slice(-8) } },
-    });
-    tenant.groupId = group.id || (group.data && group.data.id) || (group.profile_group && group.profile_group.id);
-    if (!tenant.groupId) throw new Error('Postproxy created a customer group but did not return its ID.');
+    const group = await resolvePostproxyGroup(env, device);
+    tenant.groupId = String(group.id);
     await savePostproxyTenant(env, device, tenant);
   }
   if (!tenant.scopedKey) {
