@@ -1,5 +1,5 @@
 // ============================================================
-// StudentNija AI Proxy v19.2 – Registration Error Handling + Customer-Scoped Postproxy
+// StudentNija AI Proxy v19.3 – Cloudflare PBKDF2 Registration Fix + Customer-Scoped Postproxy
 // v19 adds in-app registration/login, account-level customer IDs, legacy-device migration and clearer KV/Postproxy diagnostics.
 // Existing HTML/CSS/UI JavaScript remain together in Html/index.html; this file is the Cloudflare Worker.
 // ============================================================
@@ -103,7 +103,7 @@ export default {
       return jsonResponse({
         success: true,
         service: 'StudentNija AI Proxy',
-        version: '19.2-registration-error-handling',
+        version: '19.3-pbkdf2-100k-registration-fix',
         status: 'online',
         timestamp: new Date().toISOString(),
         capabilities: {
@@ -2156,20 +2156,26 @@ async function postproxyOAuthCallback(env, url) {
 }
 
 const SOCIAL_AUTH_SESSION_TTL = 60 * 60 * 24 * 30;
-const SOCIAL_PASSWORD_ITERATIONS = 210000;
+// Cloudflare Workers Web Crypto rejects PBKDF2 iteration counts above 100,000.
+// Keep registration and verification on the same supported work factor.
+const SOCIAL_PASSWORD_ITERATIONS = 100000;
 
 function socialUserPublic(user) {
   return { id: String(user.id), email: String(user.email), displayName: String(user.displayName || '') };
 }
 
 async function socialPasswordHash(password, salt, iterations = SOCIAL_PASSWORD_ITERATIONS) {
+  const count = Number(iterations);
+  if (!Number.isInteger(count) || count < 100000 || count > SOCIAL_PASSWORD_ITERATIONS) {
+    throw new Error('PBKDF2 iteration count must be exactly 100000 in this Worker.');
+  }
   const material = await crypto.subtle.importKey(
     'raw', new TextEncoder().encode(String(password)), 'PBKDF2', false, ['deriveBits']
   );
   const bits = await crypto.subtle.deriveBits({
     name: 'PBKDF2',
     salt: new TextEncoder().encode(String(salt)),
-    iterations,
+    iterations: count,
     hash: 'SHA-256',
   }, material, 256);
   return Array.from(new Uint8Array(bits)).map(b => b.toString(16).padStart(2, '0')).join('');
@@ -2396,7 +2402,10 @@ async function handleSocialAuthRoutes(request, env, url) {
     const userId = await env.SOCIAL_KV.get('social:user-email:' + emailHash);
     const user = userId ? await env.SOCIAL_KV.get('social:user:' + userId, 'json') : null;
     if (!user || user.status === 'disabled') return errorResponse('Email or password is incorrect.', 401);
-    const iterations = Math.max(100000, Math.min(600000, Number(user.passwordIterations || SOCIAL_PASSWORD_ITERATIONS)));
+    const iterations = Number(user.passwordIterations || SOCIAL_PASSWORD_ITERATIONS);
+    if (!Number.isInteger(iterations) || iterations !== SOCIAL_PASSWORD_ITERATIONS) {
+      return errorResponse('This account uses an unsupported password-hash setting. Account recovery is required before signing in.', 409);
+    }
     const candidate = await socialPasswordHash(password, user.passwordSalt, iterations);
     if (!socialConstantTimeEqual(candidate, user.passwordHash)) return errorResponse('Email or password is incorrect.', 401);
     await migrateLegacyInstallationData(env, request, user);
