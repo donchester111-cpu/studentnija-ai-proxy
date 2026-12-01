@@ -1,13 +1,13 @@
 // ============================================================
-// StudentNija AI Proxy v18.3 – Automation Routes + Safe Postproxy Multi-Tenant Group Allocation
-// v18 extends v17 with verified platform-specific fields, Bluesky thread publishing and strict format guards.
-// v18.3 preserves per-device Postproxy group isolation and refuses unsafe shared-group fallbacks.
+// StudentNija AI Proxy v19.1 – In-App Customer Accounts + Customer-Scoped Postproxy
+// v19 adds in-app registration/login, account-level customer IDs, legacy-device migration and clearer KV/Postproxy diagnostics.
+// Existing HTML/CSS/UI JavaScript remain together in Html/index.html; this file is the Cloudflare Worker.
 // ============================================================
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type, X-SM-Device, X-SM-Device-Key',
+  'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-SM-Device, X-SM-Device-Key',
   'Access-Control-Max-Age': '86400',
 };
 
@@ -103,7 +103,7 @@ export default {
       return jsonResponse({
         success: true,
         service: 'StudentNija AI Proxy',
-        version: '18.3-postproxy-tenant-isolation',
+        version: '19.1-in-app-customer-auth-postproxy-diagnostics',
         status: 'online',
         timestamp: new Date().toISOString(),
         capabilities: {
@@ -905,6 +905,12 @@ async function handleSocialRoutes(request, env, url) {
     return errorResponse('Social storage encryption is not configured. Add SOCIAL_ENCRYPTION_KEY as a Worker secret (32+ characters).', 503);
   }
 
+  // In-app account registration/login. These routes are the only social routes
+  // that do not require an existing customer session.
+  if (path.startsWith('/social/auth/')) {
+    return await handleSocialAuthRoutes(request, env, url);
+  }
+
   // Postproxy redirects back here after the customer completes hosted OAuth.
   if (path === '/social/postproxy/callback' && request.method === 'GET') {
     return await postproxyOAuthCallback(env, url);
@@ -912,13 +918,13 @@ async function handleSocialRoutes(request, env, url) {
 
   if (path.startsWith('/social/postproxy/')) {
     if (!env.POSTPROXY_API_KEY) return errorResponse('Postproxy is not configured. Add POSTPROXY_API_KEY as a Worker secret.', 503);
-    const device = await requireSocialDevice(request, env, path === '/social/postproxy/bootstrap' || path === '/social/postproxy/profiles');
+    const device = await requireSocialUser(request, env);
     if (device instanceof Response) return device;
     return await handlePostproxyRoute(request, env, url, device);
   }
 
   if (path.startsWith('/social/automation/')) {
-    const device = await requireSocialDevice(request, env, false);
+    const device = await requireSocialUser(request, env);
     if (device instanceof Response) return device;
     if (!env.POSTPROXY_API_KEY) return errorResponse('Postproxy is not configured. Add POSTPROXY_API_KEY as a Worker secret.', 503);
     return await handleAutomationRoute(request, env, url, device);
@@ -928,7 +934,7 @@ async function handleSocialRoutes(request, env, url) {
   if (path === '/social/oauth/callback' && request.method === 'GET') return await socialOAuthCallback(request, env, url);
   if (path === '/social/whatsapp/launch' && request.method === 'GET') return await socialWhatsAppLaunch(env, url);
   if (path === '/social/whatsapp/complete' && request.method === 'POST') return await socialWhatsAppComplete(request, env, url);
-  const device = await requireSocialDevice(request, env, path === '/social/oauth/start' || path === '/social/connections');
+  const device = await requireSocialUser(request, env);
   if (device instanceof Response) return device;
   if (path === '/social/oauth/start' && request.method === 'POST') {
     let body; try { body = await request.json(); } catch { return errorResponse('Invalid JSON body.', 400); }
@@ -1456,6 +1462,12 @@ async function postproxyFetch(token, path, options = {}) {
 
 async function savePostproxyTenant(env, device, tenant) {
   await env.SOCIAL_KV.put('postproxy:tenant:' + device.id, JSON.stringify(await socialEncrypt(env, tenant)));
+  if (tenant && tenant.groupId) {
+    await env.SOCIAL_KV.put('postproxy:group-owner:' + String(tenant.groupId), JSON.stringify({
+      userId: String(device.id),
+      assignedAt: Date.now(),
+    }));
+  }
 }
 
 async function getPostproxyTenant(env, device) {
@@ -1477,26 +1489,54 @@ async function postproxyListProfileGroups(token) {
 
 async function postproxyMappedGroupIds(env) {
   const mapped = new Set();
-  let cursor;
+  if (!env.SOCIAL_KV || typeof env.SOCIAL_KV.list !== 'function') {
+    throw new Error('SOCIAL_KV is bound, but key listing is unavailable. Rebind SOCIAL_KV to the existing Cloudflare KV namespace.');
+  }
+
   try {
+    // New records are indexed by Postproxy group ID. This is fast to read and
+    // avoids decrypting every customer's credential record on every signup.
+    let ownerCursor;
     do {
-      const options = { prefix: 'postproxy:tenant:', limit: 1000 };
-      if (cursor) options.cursor = cursor;
-      const page = await env.SOCIAL_KV.list(options);
+      const page = await env.SOCIAL_KV.list({ prefix: 'postproxy:group-owner:', limit: 1000, ...(ownerCursor ? { cursor: ownerCursor } : {}) });
       for (const item of (page.keys || [])) {
-        const encrypted = await env.SOCIAL_KV.get(item.name, 'json');
-        if (!encrypted) continue;
-        const tenant = await socialDecrypt(env, encrypted);
+        const groupId = item.name.slice('postproxy:group-owner:'.length);
+        if (groupId) mapped.add(String(groupId));
+      }
+      ownerCursor = page.list_complete ? undefined : page.cursor;
+      if (!page.list_complete && !ownerCursor) throw new Error('KV returned an incomplete group-owner page without a cursor.');
+    } while (ownerCursor);
+
+    // Read older tenant records too, so customers created before this version
+    // remain protected and their groups are never accidentally reallocated.
+    let tenantCursor;
+    do {
+      const page = await env.SOCIAL_KV.list({ prefix: 'postproxy:tenant:', limit: 1000, ...(tenantCursor ? { cursor: tenantCursor } : {}) });
+      for (const item of (page.keys || [])) {
+        const saved = await env.SOCIAL_KV.get(item.name, 'json');
+        if (!saved) continue;
+        let tenant;
+        if (saved && typeof saved === 'object' && saved.iv && saved.data) {
+          try {
+            tenant = await socialDecrypt(env, saved);
+          } catch (decryptError) {
+            throw new Error('Could not decrypt saved mapping ' + item.name + '. SOCIAL_ENCRYPTION_KEY may have changed since it was saved.');
+          }
+        } else if (saved && typeof saved === 'object' && saved.groupId) {
+          // Compatibility with any older plaintext tenant records.
+          tenant = saved;
+        } else {
+          throw new Error('Saved mapping ' + item.name + ' has an unsupported format. No group was reallocated.');
+        }
         if (tenant && tenant.groupId) mapped.add(String(tenant.groupId));
       }
-      cursor = page.list_complete ? undefined : page.cursor;
-      if (!page.list_complete && !cursor) {
-        throw new Error('Postproxy tenant mapping pagination did not return a cursor.');
-      }
-    } while (cursor);
+      tenantCursor = page.list_complete ? undefined : page.cursor;
+      if (!page.list_complete && !tenantCursor) throw new Error('KV returned an incomplete tenant-mapping page without a cursor.');
+    } while (tenantCursor);
   } catch (error) {
-    console.error('[Postproxy group mapping]', error?.message || error);
-    throw new Error('Social Manager AI could not verify existing customer-to-group assignments. No group was reused or created. Check the SOCIAL_KV binding and retry.');
+    const detail = String(error && error.message || error || 'Unknown KV error').slice(0, 220);
+    console.error('[Postproxy group mapping] ' + detail);
+    throw new Error('Could not verify customer-to-group ownership in SOCIAL_KV. No Postproxy group was reused or created. Cause: ' + detail + ' Check that SOCIAL_KV points to the original namespace and SOCIAL_ENCRYPTION_KEY has not changed.');
   }
   return mapped;
 }
@@ -1525,6 +1565,15 @@ async function resolvePostproxyGroup(env, device) {
   const unassignedGroups = groups.filter(g => g && g.id && !assignedGroupIds.has(String(g.id)));
   const legacy = unassignedGroups.find(g => String(g.name || '') === legacyName);
   if (legacy) return legacy;
+
+  // Prefer one clearly app-labelled seed group when present. In the currently
+  // linked Postproxy workspace, the only named app group is "Social"; this
+  // avoids treating the generic Default group as the customer's app workspace.
+  const preferredGroups = unassignedGroups.filter(g => {
+    const name = String(g.name || '').trim().toLowerCase();
+    return name === 'social' || name === 'social manager' || name === 'social manager ai';
+  });
+  if (preferredGroups.length === 1) return preferredGroups[0];
 
   // Claim the one unassigned/default group when it is unambiguous. This makes
   // the first app installation reuse Postproxy's signup-created group.
@@ -1619,6 +1668,29 @@ async function handlePostproxyRoute(request, env, url, device) {
     if (path === '/social/postproxy/bootstrap' && request.method === 'POST') {
       const tenant = await ensurePostproxyTenant(env, device);
       return jsonResponse({ success: true, tenantReady: true, profileGroupId: tenant.groupId });
+    }
+
+    // Read-only health check for the app's Postproxy + customer mapping path.
+    // It deliberately does not claim or create a profile group or API key.
+    if (path === '/social/postproxy/diagnostics' && request.method === 'GET') {
+      const kvProbe = await env.SOCIAL_KV.list({ prefix: 'postproxy:group-owner:', limit: 1000 });
+      if (!kvProbe || !Array.isArray(kvProbe.keys)) throw new Error('SOCIAL_KV returned an invalid key-list response. Check the Cloudflare KV binding.');
+      const mapped = await postproxyMappedGroupIds(env);
+      const groups = await postproxyListProfileGroups(env.POSTPROXY_API_KEY);
+      const tenant = await getPostproxyTenant(env, device);
+      return jsonResponse({
+        success: true,
+        diagnostics: {
+          customerAccount: device.id,
+          kvBinding: 'ok',
+          kvOwnershipIndex: 'ok',
+          mappedCustomerGroups: mapped.size,
+          postproxyApi: 'ok',
+          visibleProfileGroups: groups.length,
+          customerWorkspaceReady: !!(tenant && tenant.groupId && tenant.scopedKey),
+          customerGroupAssigned: !!(tenant && tenant.groupId),
+        },
+      });
     }
 
     const tenant = await ensurePostproxyTenant(env, device);
@@ -2083,29 +2155,242 @@ async function postproxyOAuthCallback(env, url) {
   }
 }
 
-async function requireSocialDevice(request, env, allowRegister) {
-  const deviceId = String(request.headers.get('X-SM-Device') || '');
-  const deviceKey = String(request.headers.get('X-SM-Device-Key') || '');
-  if (!SOCIAL_DEVICE_RE.test(deviceId) || deviceKey.length < 32 || deviceKey.length > 256) {
-    return errorResponse('This app installation is not identified. Restart Social Manager AI and try again.', 401);
+const SOCIAL_AUTH_SESSION_TTL = 60 * 60 * 24 * 30;
+const SOCIAL_PASSWORD_ITERATIONS = 210000;
+
+function socialUserPublic(user) {
+  return { id: String(user.id), email: String(user.email), displayName: String(user.displayName || '') };
+}
+
+async function socialPasswordHash(password, salt, iterations = SOCIAL_PASSWORD_ITERATIONS) {
+  const material = await crypto.subtle.importKey(
+    'raw', new TextEncoder().encode(String(password)), 'PBKDF2', false, ['deriveBits']
+  );
+  const bits = await crypto.subtle.deriveBits({
+    name: 'PBKDF2',
+    salt: new TextEncoder().encode(String(salt)),
+    iterations,
+    hash: 'SHA-256',
+  }, material, 256);
+  return Array.from(new Uint8Array(bits)).map(b => b.toString(16).padStart(2, '0')).join('');
+}
+
+function socialConstantTimeEqual(a, b) {
+  const left = String(a || ''), right = String(b || '');
+  if (left.length !== right.length) return false;
+  let diff = 0;
+  for (let i = 0; i < left.length; i++) diff |= left.charCodeAt(i) ^ right.charCodeAt(i);
+  return diff === 0;
+}
+
+function socialBearerToken(request) {
+  const header = String(request.headers.get('Authorization') || '');
+  const match = header.match(/^Bearer\s+([A-Za-z0-9_-]{40,120})$/i);
+  return match ? match[1] : '';
+}
+
+async function createSocialSession(env, user) {
+  const token = socialRandom(64);
+  const tokenHash = await socialSha256(token);
+  const now = Date.now();
+  const expiresAt = now + SOCIAL_AUTH_SESSION_TTL * 1000;
+  await env.SOCIAL_KV.put('social:session:' + tokenHash, JSON.stringify({
+    userId: user.id,
+    createdAt: now,
+    expiresAt,
+  }), { expirationTtl: SOCIAL_AUTH_SESSION_TTL });
+  return { sessionToken: token, expiresAt: new Date(expiresAt).toISOString() };
+}
+
+async function resolveSocialSession(request, env) {
+  const token = socialBearerToken(request);
+  if (!token) return null;
+  const tokenHash = await socialSha256(token);
+  const sessionKey = 'social:session:' + tokenHash;
+  const session = await env.SOCIAL_KV.get(sessionKey, 'json');
+  if (!session || !session.userId || Number(session.expiresAt || 0) <= Date.now()) {
+    if (session) await env.SOCIAL_KV.delete(sessionKey);
+    return null;
   }
-  const keyHash = await socialSha256(deviceKey);
-  const recordKey = `device:${deviceId}`;
-  const existing = await env.SOCIAL_KV.get(recordKey, 'json');
-  if (!existing) {
-    if (!allowRegister) return errorResponse('This app installation has not been registered. Tap Connect again.', 401);
-    await env.SOCIAL_KV.put(recordKey, JSON.stringify({ keyHash, createdAt: Date.now() }));
-  } else if (existing.keyHash !== keyHash) {
-    return errorResponse('This app installation could not be verified.', 403);
+  const user = await env.SOCIAL_KV.get('social:user:' + session.userId, 'json');
+  if (!user || user.status === 'disabled') return null;
+  return { user, sessionKey, tokenHash };
+}
+
+async function requireSocialUser(request, env) {
+  const resolved = await resolveSocialSession(request, env);
+  if (!resolved) return errorResponse('Please sign in to your Social Manager account, then retry.', 401);
+  const installationId = String(request.headers.get('X-SM-Device') || '');
+  return {
+    id: String(resolved.user.id),
+    userId: String(resolved.user.id),
+    email: String(resolved.user.email || ''),
+    displayName: String(resolved.user.displayName || ''),
+    installationId: SOCIAL_DEVICE_RE.test(installationId) ? installationId : null,
+  };
+}
+
+async function migrateLegacyInstallationData(env, request, user) {
+  const installationId = String(request.headers.get('X-SM-Device') || '');
+  const installationKey = String(request.headers.get('X-SM-Device-Key') || '');
+  if (!SOCIAL_DEVICE_RE.test(installationId) || installationKey.length < 32 || installationKey.length > 256) return;
+
+  try {
+    const installation = await env.SOCIAL_KV.get('device:' + installationId, 'json');
+    if (!installation || !installation.keyHash || !socialConstantTimeEqual(await socialSha256(installationKey), installation.keyHash)) return;
+
+    // Move previously connected direct-OAuth profiles to the authenticated
+    // customer account. These values are already encrypted; copy them as-is.
+    for (const platform of ['instagram','facebook','messenger','tiktok','whatsapp','youtube','linkedin','x']) {
+      const oldConnectionKey = 'connection:' + installationId + ':' + platform;
+      const newConnectionKey = 'connection:' + user.id + ':' + platform;
+      if (!(await env.SOCIAL_KV.get(newConnectionKey))) {
+        const oldConnection = await env.SOCIAL_KV.get(oldConnectionKey);
+        if (oldConnection !== null) await env.SOCIAL_KV.put(newConnectionKey, oldConnection);
+      }
+    }
+
+    const legacyTenantKey = 'postproxy:tenant:' + installationId;
+    const currentTenantKey = 'postproxy:tenant:' + user.id;
+    const currentTenant = await env.SOCIAL_KV.get(currentTenantKey, 'json');
+    if (!currentTenant) {
+      const legacySaved = await env.SOCIAL_KV.get(legacyTenantKey, 'json');
+      if (legacySaved) {
+        let tenant = legacySaved;
+        if (legacySaved && legacySaved.iv && legacySaved.data) tenant = await socialDecrypt(env, legacySaved);
+        if (tenant && tenant.groupId) await savePostproxyTenant(env, { id: user.id }, tenant);
+      }
+    }
+
+    // Preserve the old installation's automation preferences when the new
+    // account workspace has not saved its own configuration yet.
+    const oldConfigKey = 'automation:config:' + installationId;
+    const newConfigKey = 'automation:config:' + user.id;
+    const newConfigExists = await env.SOCIAL_KV.get(newConfigKey);
+    const oldConfig = await env.SOCIAL_KV.get(oldConfigKey, 'json');
+    if (!newConfigExists && oldConfig) {
+      await env.SOCIAL_KV.put(newConfigKey, JSON.stringify(oldConfig));
+      for (const profileId of Object.keys(oldConfig.profiles || {})) {
+        const oldMediaKey = automationMediaKey(installationId, profileId);
+        const newMediaKey = automationMediaKey(user.id, profileId);
+        const alreadyMigrated = await env.SOCIAL_KV.get(newMediaKey);
+        const oldItems = await env.SOCIAL_KV.get(oldMediaKey, 'json') || [];
+        if (!alreadyMigrated && oldItems.length) {
+          let canCopy = true;
+          if (env.SOCIAL_MEDIA && typeof env.SOCIAL_MEDIA.get === 'function' && typeof env.SOCIAL_MEDIA.put === 'function') {
+            for (const item of oldItems) {
+              if (!item || !item.id) continue;
+              const oldObjectKey = automationMediaObjectKey(installationId, profileId, item.id);
+              const newObjectKey = automationMediaObjectKey(user.id, profileId, item.id);
+              const object = await env.SOCIAL_MEDIA.get(oldObjectKey);
+              if (!object) { canCopy = false; break; }
+              await env.SOCIAL_MEDIA.put(newObjectKey, object.body, {
+                httpMetadata: object.httpMetadata,
+                customMetadata: { deviceId: user.id, profileId, mediaId: item.id, migratedFrom: installationId },
+              });
+            }
+          } else {
+            canCopy = false;
+          }
+          if (canCopy) await env.SOCIAL_KV.put(newMediaKey, JSON.stringify(oldItems));
+        }
+        for (const suffix of ['history:', 'last-post:', 'last-attempt:', 'last-inbox-check:']) {
+          const oldKey = 'automation:' + suffix + installationId + ':' + profileId;
+          const newKey = 'automation:' + suffix + user.id + ':' + profileId;
+          const existing = await env.SOCIAL_KV.get(newKey);
+          const oldValue = await env.SOCIAL_KV.get(oldKey);
+          if (!existing && oldValue !== null) await env.SOCIAL_KV.put(newKey, oldValue);
+        }
+      }
+    }
+    const oldNotificationsKey = 'automation:notifications:' + installationId;
+    const newNotificationsKey = 'automation:notifications:' + user.id;
+    if (!(await env.SOCIAL_KV.get(newNotificationsKey))) {
+      const notices = await env.SOCIAL_KV.get(oldNotificationsKey);
+      if (notices !== null) await env.SOCIAL_KV.put(newNotificationsKey, notices);
+    }
+  } catch (error) {
+    // Login must remain available even if legacy data needs manual repair.
+    console.error('[Social account legacy migration]', String(error && error.message || error).slice(0, 220));
   }
-  return { id: deviceId, keyHash };
+}
+
+async function handleSocialAuthRoutes(request, env, url) {
+  const path = url.pathname;
+  if (path === '/social/auth/register' && request.method === 'POST') {
+    let body;
+    try { body = await request.json(); } catch { return errorResponse('Enter valid account details.', 400); }
+    const displayName = String(body.displayName || body.name || '').trim().replace(/\s+/g, ' ').slice(0, 60);
+    const email = String(body.email || '').trim().toLowerCase();
+    const password = String(body.password || '');
+    if (displayName.length < 2) return errorResponse('Enter your name (at least 2 characters).', 400);
+    if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return errorResponse('Enter a valid email address.', 400);
+    if (password.length < 10 || password.length > 128) return errorResponse('Use a password between 10 and 128 characters.', 400);
+    const emailHash = await socialSha256(email);
+    const emailKey = 'social:user-email:' + emailHash;
+    const existingId = await env.SOCIAL_KV.get(emailKey);
+    if (existingId) return errorResponse('An account already exists for this email. Sign in instead.', 409);
+
+    const userId = 'usr_' + socialRandom(32);
+    const salt = socialRandom(32);
+    const passwordHash = await socialPasswordHash(password, salt);
+    const user = {
+      id: userId,
+      email,
+      displayName,
+      passwordSalt: salt,
+      passwordHash,
+      passwordIterations: SOCIAL_PASSWORD_ITERATIONS,
+      status: 'active',
+      createdAt: new Date().toISOString(),
+    };
+    await env.SOCIAL_KV.put('social:user:' + userId, JSON.stringify(user));
+    await env.SOCIAL_KV.put(emailKey, userId);
+    await migrateLegacyInstallationData(env, request, user);
+    const session = await createSocialSession(env, user);
+    return jsonResponse({ success: true, user: socialUserPublic(user), ...session });
+  }
+
+  if (path === '/social/auth/login' && request.method === 'POST') {
+    let body;
+    try { body = await request.json(); } catch { return errorResponse('Enter your email and password.', 400); }
+    const email = String(body.email || '').trim().toLowerCase();
+    const password = String(body.password || '');
+    if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || !password || password.length > 128) {
+      return errorResponse('Email or password is incorrect.', 401);
+    }
+    const emailHash = await socialSha256(email);
+    const userId = await env.SOCIAL_KV.get('social:user-email:' + emailHash);
+    const user = userId ? await env.SOCIAL_KV.get('social:user:' + userId, 'json') : null;
+    if (!user || user.status === 'disabled') return errorResponse('Email or password is incorrect.', 401);
+    const iterations = Math.max(100000, Math.min(600000, Number(user.passwordIterations || SOCIAL_PASSWORD_ITERATIONS)));
+    const candidate = await socialPasswordHash(password, user.passwordSalt, iterations);
+    if (!socialConstantTimeEqual(candidate, user.passwordHash)) return errorResponse('Email or password is incorrect.', 401);
+    await migrateLegacyInstallationData(env, request, user);
+    const session = await createSocialSession(env, user);
+    return jsonResponse({ success: true, user: socialUserPublic(user), ...session });
+  }
+
+  if (path === '/social/auth/session' && request.method === 'GET') {
+    const resolved = await resolveSocialSession(request, env);
+    if (!resolved) return errorResponse('Your session has expired. Please sign in again.', 401);
+    return jsonResponse({ success: true, user: socialUserPublic(resolved.user) });
+  }
+
+  if (path === '/social/auth/logout' && request.method === 'POST') {
+    const resolved = await resolveSocialSession(request, env);
+    if (resolved) await env.SOCIAL_KV.delete(resolved.sessionKey);
+    return jsonResponse({ success: true, loggedOut: true });
+  }
+
+  return errorResponse('Unknown account endpoint.', 404);
 }
 
 async function socialOAuthStart(env, url, device, body) {
   const platform = String(body.platform || '').toLowerCase();
   const redirectUri = `${url.origin}/social/oauth/callback`;
   const state = socialRandom(32);
-  const entry = { platform, deviceId: device.id, deviceHash: device.keyHash, redirectUri, createdAt: Date.now() };
+  const entry = { platform, userId: device.id, redirectUri, createdAt: Date.now() };
   let authorizeUrl = '';
 
   if (platform === 'instagram') {
@@ -2147,7 +2432,7 @@ async function socialOAuthStart(env, url, device, body) {
   } else if (platform === 'whatsapp') {
     if (!env.META_APP_ID || !env.META_APP_SECRET || !env.META_WHATSAPP_CONFIG_ID) return socialMissingConfig('WhatsApp Business', 'META_APP_ID, META_APP_SECRET and META_WHATSAPP_CONFIG_ID');
     const ticket = socialRandom(36);
-    await env.SOCIAL_KV.put(`wa_ticket:${ticket}`, JSON.stringify({ deviceId: device.id, deviceHash: device.keyHash, createdAt: Date.now() }), { expirationTtl: 600 });
+    await env.SOCIAL_KV.put(`wa_ticket:${ticket}`, JSON.stringify({ userId: device.id, createdAt: Date.now() }), { expirationTtl: 600 });
     authorizeUrl = `${url.origin}/social/whatsapp/launch?ticket=${encodeURIComponent(ticket)}`;
   } else {
     return errorResponse('This social platform is not supported.', 400);
@@ -2174,8 +2459,9 @@ async function socialOAuthCallback(request, env, url) {
   const pending = await env.SOCIAL_KV.get(stateKey, 'json');
   if (!pending || Date.now() - Number(pending.createdAt || 0) > 600000) return socialCallbackPage(false, 'This sign-in request expired. Return to the app and try Connect again.');
   await env.SOCIAL_KV.delete(stateKey);
-  const device = await env.SOCIAL_KV.get(`device:${pending.deviceId}`, 'json');
-  if (!device || device.keyHash !== pending.deviceHash) return socialCallbackPage(false, 'The app installation could not be verified.');
+  const userId = String(pending.userId || pending.deviceId || '');
+  const user = userId ? await env.SOCIAL_KV.get(`social:user:${userId}`, 'json') : null;
+  if (!user || user.status === 'disabled') return socialCallbackPage(false, 'The customer account for this connection could not be verified. Sign in again and reconnect.');
 
   try {
     const account = await socialExchangeCode(env, pending, code, url.origin);
@@ -2183,7 +2469,7 @@ async function socialOAuthCallback(request, env, url) {
     account.connectedAt = new Date().toISOString();
     account.needsReauth = false;
     const encrypted = await socialEncrypt(env, account);
-    await env.SOCIAL_KV.put(`connection:${pending.deviceId}:${pending.platform}`, JSON.stringify(encrypted));
+    await env.SOCIAL_KV.put(`connection:${userId}:${pending.platform}`, JSON.stringify(encrypted));
     return socialCallbackPage(true, `${account.platformLabel || pending.platform} account connected${account.profile?.username ? ` as @${account.profile.username}` : account.profile?.name ? ` as ${account.profile.name}` : ''}. Return to Social Manager AI.`);
   } catch (error) {
     console.error(`[Social OAuth] ${pending.platform} exchange failed:`, error?.message || error);
@@ -2285,8 +2571,9 @@ async function socialWhatsAppComplete(request, env, url) {
   const pending = await env.SOCIAL_KV.get(`wa_ticket:${ticket}`, 'json');
   if (!pending || Date.now() - Number(pending.createdAt || 0) > 600000) return errorResponse('This WhatsApp signup request expired. Start again from the app.', 410);
   await env.SOCIAL_KV.delete(`wa_ticket:${ticket}`);
-  const device = await env.SOCIAL_KV.get(`device:${pending.deviceId}`, 'json');
-  if (!device || device.keyHash !== pending.deviceHash) return errorResponse('The app installation could not be verified.', 403);
+  const userId = String(pending.userId || pending.deviceId || '');
+  const user = userId ? await env.SOCIAL_KV.get(`social:user:${userId}`, 'json') : null;
+  if (!user || user.status === 'disabled') return errorResponse('The customer account for this WhatsApp connection could not be verified. Sign in again and reconnect.', 403);
   try {
     const version = env.META_GRAPH_VERSION || SOCIAL_META_VERSION_DEFAULT;
     const tokenUrl = new URL(`https://graph.facebook.com/${version}/oauth/access_token`);
@@ -2297,7 +2584,7 @@ async function socialWhatsAppComplete(request, env, url) {
     const wabaId = info.waba_id || info.wabaId || info.whatsapp_business_account_id || null;
     const phoneNumberId = info.phone_number_id || info.phoneNumberId || null;
     const account = { platform:'whatsapp', platformLabel:'WhatsApp Business', accessToken:tokenData.access_token, refreshToken:null, tokenType:'Bearer', scope:'whatsapp_business_management,whatsapp_business_messaging', expiresAt:tokenData.expires_in ? Date.now()+Number(tokenData.expires_in)*1000 : null, profile:{ id:wabaId, name:'WhatsApp Business', username:null, avatar:null }, extra:{ wabaId, phoneNumberId, businessId:info.business_id||info.businessId||null, sessionInfo:info }, connectedAt:new Date().toISOString(), needsReauth:false };
-    await env.SOCIAL_KV.put(`connection:${pending.deviceId}:whatsapp`, JSON.stringify(await socialEncrypt(env, account)));
+    await env.SOCIAL_KV.put(`connection:${userId}:whatsapp`, JSON.stringify(await socialEncrypt(env, account)));
     return jsonResponse({ success:true, connected:true, platform:'whatsapp', profile:account.profile });
   } catch (error) {
     console.error('[Social OAuth] WhatsApp signup failed:', error?.message || error);
