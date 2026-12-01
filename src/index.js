@@ -1,6 +1,7 @@
 // ============================================================
-// StudentNija AI Proxy v18.0 – Verified Postproxy Platform Options + Validation
+// StudentNija AI Proxy v18.3 – Automation Routes + Safe Postproxy Multi-Tenant Group Allocation
 // v18 extends v17 with verified platform-specific fields, Bluesky thread publishing and strict format guards.
+// v18.3 preserves per-device Postproxy group isolation and refuses unsafe shared-group fallbacks.
 // ============================================================
 
 const corsHeaders = {
@@ -102,7 +103,7 @@ export default {
       return jsonResponse({
         success: true,
         service: 'StudentNija AI Proxy',
-        version: '18.0-postproxy-multiplatform',
+        version: '18.3-postproxy-tenant-isolation',
         status: 'online',
         timestamp: new Date().toISOString(),
         capabilities: {
@@ -113,6 +114,8 @@ export default {
           imageGeneration: Boolean(env.AI),
           webSearch: Boolean(env.TAVILY_API_KEY),
           urlReading: true,
+          automation: true,
+          mediaLibrary: Boolean(env.SOCIAL_MEDIA),
           fallbackRouting: true,
         },
         endpoints: ['/ai', '/chat', '/think', '/expert', '/vision', '/image', '/search', '/fetch-url', '/groq', '/gemini', '/github', '/health'],
@@ -154,6 +157,9 @@ export default {
       console.error('Unhandled error:', error);
       return jsonResponse({ success: false, error: 'Internal server error.' }, 500);
     }
+  },
+  async scheduled(controller, env, ctx) {
+    ctx.waitUntil(runAutomationTick(env));
   },
 };
 
@@ -911,6 +917,13 @@ async function handleSocialRoutes(request, env, url) {
     return await handlePostproxyRoute(request, env, url, device);
   }
 
+  if (path.startsWith('/social/automation/')) {
+    const device = await requireSocialDevice(request, env, false);
+    if (device instanceof Response) return device;
+    if (!env.POSTPROXY_API_KEY) return errorResponse('Postproxy is not configured. Add POSTPROXY_API_KEY as a Worker secret.', 503);
+    return await handleAutomationRoute(request, env, url, device);
+  }
+
   // Retain the previous direct-OAuth routes for backward compatibility.
   if (path === '/social/oauth/callback' && request.method === 'GET') return await socialOAuthCallback(request, env, url);
   if (path === '/social/whatsapp/launch' && request.method === 'GET') return await socialWhatsAppLaunch(env, url);
@@ -927,6 +940,492 @@ async function handleSocialRoutes(request, env, url) {
     return await socialDisconnect(env, device, String(body.platform || '').toLowerCase());
   }
   return errorResponse('Unknown social account endpoint.', 404);
+}
+
+// ============================================================
+// SERVER-SIDE AUTOMATION + PER-ACCOUNT MEDIA LIBRARY
+// Required additional binding: SOCIAL_MEDIA (Cloudflare R2 bucket)
+// Cron trigger: every minute. All automation switches default OFF.
+// ============================================================
+
+const AUTOMATION_MEDIA_MAX = 50 * 1024 * 1024;
+const AUTOMATION_MEDIA_TYPES = new Set([
+  'image/jpeg','image/png','image/gif','image/webp',
+  'video/mp4','video/quicktime','video/webm','video/x-m4v'
+]);
+
+async function handleAutomationRoute(request, env, url, device) {
+  const path = url.pathname;
+  let body = {};
+  let upload = null;
+  if (request.method === 'POST' || request.method === 'PUT') {
+    const contentType = String(request.headers.get('Content-Type') || '').toLowerCase();
+    if (contentType.includes('multipart/form-data')) {
+      if (path !== '/social/automation/media') return errorResponse('Multipart data is accepted only for media-library uploads.', 415);
+      try {
+        const form = await request.formData();
+        const raw = form.get('payload');
+        body = typeof raw === 'string' ? JSON.parse(raw) : {};
+        upload = form.get('mediaFile');
+      } catch { return errorResponse('The selected media upload was not valid.', 400); }
+    } else {
+      try { body = await request.json(); } catch { return errorResponse('Invalid JSON body.', 400); }
+    }
+  }
+
+  try {
+    if (path === '/social/automation/config' && request.method === 'GET') {
+      const config = await env.SOCIAL_KV.get('automation:config:' + device.id, 'json') || { version: 1, paused: false, timezone: 'Africa/Lagos', profiles: {} };
+      return jsonResponse({ success: true, config });
+    }
+
+    if (path === '/social/automation/config' && (request.method === 'POST' || request.method === 'PUT')) {
+      const incoming = body.config && typeof body.config === 'object' ? body.config : body;
+      const current = await env.SOCIAL_KV.get('automation:config:' + device.id, 'json') || {};
+      const timezone = String(incoming.timezone || 'Africa/Lagos').slice(0, 80);
+      try { new Intl.DateTimeFormat('en', { timeZone: timezone }).format(new Date()); }
+      catch { return errorResponse('Choose a valid time zone, such as Africa/Lagos.', 400); }
+      const profiles = {};
+      const rawProfiles = incoming.profiles && typeof incoming.profiles === 'object' ? incoming.profiles : {};
+      const ids = Object.keys(rawProfiles).slice(0, 30);
+      for (const profileId of ids) {
+        const raw = rawProfiles[profileId] || {};
+        const previous = current.profiles && current.profiles[profileId] || {};
+        if ((raw.autoComments === true && previous.autoComments !== true) || (raw.autoDM === true && previous.autoDM !== true)) {
+          await env.SOCIAL_KV.delete('automation:last-inbox-check:' + device.id + ':' + profileId);
+        }
+        profiles[profileId] = {
+          autoPost: raw.autoPost === true,
+          autoComments: raw.autoComments === true,
+          autoDM: raw.autoDM === true,
+          scheduleTime: /^([01]\d|2[0-3]):[0-5]\d$/.test(String(raw.scheduleTime || '09:00')) ? String(raw.scheduleTime || '09:00') : '09:00',
+          activeFrom: /^([01]\d|2[0-3]):[0-5]\d$/.test(String(raw.activeFrom || '08:00')) ? String(raw.activeFrom || '08:00') : '08:00',
+          activeUntil: /^([01]\d|2[0-3]):[0-5]\d$/.test(String(raw.activeUntil || '22:00')) ? String(raw.activeUntil || '22:00') : '22:00',
+          replyInterval: [1,5,10,15,30,60].includes(Number(raw.replyInterval)) ? Number(raw.replyInterval) : 5,
+          days: Array.isArray(raw.days) ? Array.from(new Set(raw.days.map(Number).filter(n => Number.isInteger(n) && n >= 0 && n <= 6))) : [1,2,3,4,5,6,0],
+          timezone,
+          goal: String(raw.goal || '').slice(0, 600),
+          how: String(raw.how || '').slice(0, 1200),
+          instructions: String(raw.instructions || '').slice(0, 4000),
+          destinationId: String(raw.destinationId || '').slice(0, 200),
+          format: String(raw.format || '').slice(0, 40),
+          brand: String(raw.brand || '').slice(0, 200),
+          niche: String(raw.niche || '').slice(0, 300),
+          audience: String(raw.audience || '').slice(0, 500),
+          voice: String(raw.voice || '').slice(0, 500),
+          language: String(raw.language || 'English').slice(0, 100),
+          contentRules: String(raw.contentRules || '').slice(0, 2500),
+          commentRules: String(raw.commentRules || '').slice(0, 2500),
+          dmRules: String(raw.dmRules || '').slice(0, 2500),
+          avoid: String(raw.avoid || '').slice(0, 2500),
+        };
+      }
+      const config = { version: 1, paused: incoming.paused === true, timezone, profiles, updatedAt: Date.now() };
+      await env.SOCIAL_KV.put('automation:config:' + device.id, JSON.stringify(config));
+      return jsonResponse({ success: true, config });
+    }
+
+    if (path === '/social/automation/media' && request.method === 'GET') {
+      const profileId = String(url.searchParams.get('profile_id') || '');
+      if (!profileId) return errorResponse('Choose a connected account.', 400);
+      await assertAutomationProfile(env, device, profileId);
+      const items = await env.SOCIAL_KV.get(automationMediaKey(device.id, profileId), 'json') || [];
+      return jsonResponse({ success: true, media: items });
+    }
+
+    if (path === '/social/automation/media' && request.method === 'POST') {
+      if (!env.SOCIAL_MEDIA || typeof env.SOCIAL_MEDIA.put !== 'function') return errorResponse('Media storage is not configured. Add the SOCIAL_MEDIA R2 bucket binding.', 503);
+      const profileId = String(body.profileId || '');
+      if (!profileId || !upload || typeof upload.arrayBuffer !== 'function' || Number(upload.size) < 1) return errorResponse('Choose one image or video to add to this account.', 400);
+      await assertAutomationProfile(env, device, profileId);
+      if (Number(upload.size) > AUTOMATION_MEDIA_MAX) return errorResponse('Media files must be 50 MB or smaller.', 413);
+      let mime = String(upload.type || '').toLowerCase();
+      const ext = String(upload.name || '').toLowerCase().split('.').pop();
+      const byExt = { jpg:'image/jpeg', jpeg:'image/jpeg', png:'image/png', gif:'image/gif', webp:'image/webp', mp4:'video/mp4', mov:'video/quicktime', m4v:'video/x-m4v', webm:'video/webm' };
+      if (!AUTOMATION_MEDIA_TYPES.has(mime)) mime = byExt[ext] || mime;
+      if (!AUTOMATION_MEDIA_TYPES.has(mime)) return errorResponse('Only JPEG, PNG, GIF, WebP, MP4, MOV and WebM media are accepted.', 415);
+      const id = socialRandom(22);
+      const objectKey = 'automation-media/' + device.id + '/' + profileId + '/' + id;
+      const items = await env.SOCIAL_KV.get(automationMediaKey(device.id, profileId), 'json') || [];
+      if (items.length >= 100) return errorResponse('Each account library can hold up to 100 unused media files. Remove some files first.', 409);
+      await env.SOCIAL_MEDIA.put(objectKey, upload.stream ? upload.stream() : await upload.arrayBuffer(), {
+        httpMetadata: { contentType: mime },
+        customMetadata: { deviceId: device.id, profileId, mediaId: id, originalName: String(upload.name || ('media.' + ext)).slice(0, 180) }
+      });
+      await env.SOCIAL_KV.delete('automation:notice:dedupe:' + device.id + ':' + profileId + ':empty-library');
+      const item = { id, profileId, name: String(upload.name || ('media.' + ext)).slice(0, 180), type: mime, size: Number(upload.size), uploadedAt: new Date().toISOString() };
+      items.push(item);
+      await env.SOCIAL_KV.put(automationMediaKey(device.id, profileId), JSON.stringify(items));
+      return jsonResponse({ success: true, media: item, count: items.length });
+    }
+
+    const deleteMatch = path.match(/^\/social\/automation\/media\/([A-Za-z0-9_-]{8,80})$/);
+    if (deleteMatch && request.method === 'DELETE') {
+      if (!env.SOCIAL_MEDIA || typeof env.SOCIAL_MEDIA.delete !== 'function') return errorResponse('Media storage is not configured.', 503);
+      const profileId = String(url.searchParams.get('profile_id') || '');
+      if (!profileId) return errorResponse('Choose the account that owns this media.', 400);
+      await assertAutomationProfile(env, device, profileId);
+      const items = await env.SOCIAL_KV.get(automationMediaKey(device.id, profileId), 'json') || [];
+      const item = items.find(x => x && x.id === deleteMatch[1]);
+      if (!item) return errorResponse('That media item is not in this account library.', 404);
+      await env.SOCIAL_MEDIA.delete(automationMediaObjectKey(device.id, profileId, item.id));
+      const remaining = items.filter(x => x.id !== item.id);
+      await env.SOCIAL_KV.put(automationMediaKey(device.id, profileId), JSON.stringify(remaining));
+      if (!remaining.length) await automationPausePostIfEmpty(env, device.id, profileId);
+      return jsonResponse({ success: true, deletedId: item.id, remaining: remaining.length });
+    }
+
+    if (path === '/social/automation/history' && request.method === 'GET') {
+      const profileId = String(url.searchParams.get('profile_id') || '');
+      if (!profileId) return errorResponse('Choose a connected account.', 400);
+      await assertAutomationProfile(env, device, profileId);
+      const history = await env.SOCIAL_KV.get('automation:history:' + device.id + ':' + profileId, 'json') || [];
+      return jsonResponse({ success: true, history });
+    }
+
+    if (path === '/social/automation/notifications' && request.method === 'GET') {
+      const items = await env.SOCIAL_KV.get('automation:notifications:' + device.id, 'json') || [];
+      const since = Number(url.searchParams.get('since') || 0);
+      return jsonResponse({ success: true, notifications: items.filter(n => Number(n.createdAt || 0) > since) });
+    }
+
+    return errorResponse('Unknown automation endpoint.', 404);
+  } catch (error) {
+    console.error('[Social Manager automation]', error?.message || error);
+    return errorResponse(String(error?.message || 'Automation service failed safely.').slice(0, 220), 500);
+  }
+}
+
+function automationMediaKey(deviceId, profileId) {
+  return 'automation:media:' + deviceId + ':' + profileId;
+}
+function automationMediaObjectKey(deviceId, profileId, mediaId) {
+  return 'automation-media/' + deviceId + '/' + profileId + '/' + mediaId;
+}
+async function automationPausePostIfEmpty(env, deviceId, profileId) {
+  const media = await env.SOCIAL_KV.get(automationMediaKey(deviceId, profileId), 'json') || [];
+  if (media.length) return false;
+  const configKey = 'automation:config:' + deviceId;
+  const config = await env.SOCIAL_KV.get(configKey, 'json');
+  const settings = config && config.profiles && config.profiles[profileId];
+  if (!settings || settings.autoPost !== true) return false;
+  settings.autoPost = false;
+  config.profiles[profileId] = settings;
+  await env.SOCIAL_KV.put(configKey, JSON.stringify(config));
+  await automationNotify(env, deviceId, profileId, 'empty-library', 'Auto Post paused: media library empty', 'The last image or video was used or removed. Auto Post is now OFF. Upload more media and switch it on again.');
+  return true;
+}
+async function assertAutomationProfile(env, device, profileId) {
+  const tenant = await getPostproxyTenant(env, device);
+  if (!tenant || !tenant.scopedKey) throw new Error('Connect your social account first.');
+  const profiles = await postproxyProfiles(tenant);
+  if (!profiles.some(p => String(p.id) === String(profileId))) throw new Error('That profile does not belong to this device.');
+  return { tenant, profiles };
+}
+
+async function automationNotify(env, deviceId, profileId, code, title, message) {
+  const dedupeKey = 'automation:notice:dedupe:' + deviceId + ':' + profileId + ':' + code;
+  if (await env.SOCIAL_KV.get(dedupeKey)) return;
+  await env.SOCIAL_KV.put(dedupeKey, '1', { expirationTtl: 21600 });
+  const key = 'automation:notifications:' + deviceId;
+  const list = await env.SOCIAL_KV.get(key, 'json') || [];
+  list.push({ id: socialRandom(14), profileId, title: String(title || 'Social Manager AI'), message: String(message || ''), createdAt: Date.now() });
+  await env.SOCIAL_KV.put(key, JSON.stringify(list.slice(-80)));
+}
+
+function automationLocalParts(date, timezone) {
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: timezone || 'Africa/Lagos', weekday: 'short', year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', hourCycle: 'h23'
+  }).formatToParts(date);
+  const obj = {};
+  for (const p of parts) if (p.type !== 'literal') obj[p.type] = p.value;
+  const dayMap = { Sun:0, Mon:1, Tue:2, Wed:3, Thu:4, Fri:5, Sat:6 };
+  return { day: dayMap[obj.weekday], date: obj.year + '-' + obj.month + '-' + obj.day, time: obj.hour + ':' + obj.minute, minute: Number(obj.minute) };
+}
+
+async function automationAI(env, profile, config, purpose, sourceText, maxTokens) {
+  const instructionSections = [
+    'You are an autonomous social media account assistant. Follow the account owner instructions exactly unless they conflict with law, platform rules, privacy, safety, or truthfulness.',
+    'Never invent prices, offers, stock, delivery promises, product specifications, policies, testimonials, or facts. Do not expose private information. Do not impersonate customers.',
+    'Account: ' + String(profile.name || profile.username || profile.platform || 'social account'),
+    'Platform: ' + String(profile.platform || ''),
+    'Brand: ' + String(config.brand || ''),
+    'Niche: ' + String(config.niche || ''),
+    'Audience: ' + String(config.audience || ''),
+    'Preferred voice: ' + String(config.voice || config.how || 'clear, helpful and natural'),
+    'Language: ' + String(config.language || 'English'),
+    'Owner objective / why: ' + String(config.goal || ''),
+    'How to act: ' + String(config.how || ''),
+    'Extra instructions: ' + String(config.instructions || ''),
+    'Content rules: ' + String(config.contentRules || ''),
+    'Comment rules: ' + String(config.commentRules || ''),
+    'Direct-message rules: ' + String(config.dmRules || ''),
+    'Always avoid: ' + String(config.avoid || ''),
+  ];
+  const task = purpose === 'post'
+    ? 'Write one original platform-native caption for the selected media. Return only the caption text, with relevant hashtags only where natural. Keep within the platform limit.'
+    : purpose === 'comment'
+      ? 'Write one concise public reply to the comment. Acknowledge what was said, be respectful, do not argue or make promises. Return only the reply text.'
+      : 'Write one concise private customer-service reply to the latest inbound message. Do not send a sales pitch unless requested. If the issue requires account access, refunds, legal/medical advice, or a human decision, say a team member will follow up. Return only the reply text.';
+  const prompt = task + '\n\n' + String(sourceText || '').slice(0, 7000);
+  const response = await routeAI({ mode: 'chat', system: instructionSections.join('\n'), messages: [{ role: 'user', content: prompt }], temperature: 0.55, max_tokens: maxTokens || 500 }, env);
+  if (!response.ok) throw new Error('AI provider is temporarily unavailable.');
+  const data = await response.json();
+  const text = String(data.text || '').trim();
+  if (!data.success || !text) throw new Error('AI did not return a usable response.');
+  return text;
+}
+
+async function automationAppendHistory(env, deviceId, profileId, item) {
+  const key = 'automation:history:' + deviceId + ':' + profileId;
+  const rows = await env.SOCIAL_KV.get(key, 'json') || [];
+  rows.unshift(item);
+  await env.SOCIAL_KV.put(key, JSON.stringify(rows.slice(0, 60)));
+}
+
+async function automationPublishOne(env, deviceId, profile, config, tenant, mediaItem, timezoneSlot) {
+  if (!env.SOCIAL_MEDIA) throw new Error('SOCIAL_MEDIA R2 binding is not configured.');
+  const object = await env.SOCIAL_MEDIA.get(automationMediaObjectKey(deviceId, profile.id, mediaItem.id));
+  if (!object) throw new Error('The selected media file is missing from storage.');
+  const platform = String(profile.platform || '').toLowerCase();
+  const mime = String(mediaItem.type || object.httpMetadata?.contentType || 'application/octet-stream');
+  const isVideo = mime.startsWith('video/');
+  if (platform === 'youtube' && !isVideo) throw new Error('YouTube requires a video. Add a video to this account library.');
+  if (platform === 'google_business' && isVideo) throw new Error('Google Business Profile currently accepts image media only in this automation flow.');
+  if (platform === 'bluesky') {
+    // The current upload worker flow does not combine mixed image/video and sends one media file per post.
+  }
+
+  let format = String(config.format || '');
+  if (!format) {
+    if (platform === 'tiktok') format = isVideo ? 'video' : 'image';
+    else if (platform === 'instagram') format = isVideo ? 'reel' : 'post';
+    else if (platform === 'facebook') format = 'post';
+    else if (platform === 'youtube') format = 'video';
+    else if (platform === 'pinterest') format = 'pin';
+    else if (platform === 'google_business') format = 'standard';
+    else format = 'post';
+  }
+  if (platform === 'youtube' && format !== 'video' && format !== 'short') format = 'video';
+  const needsPlacement = POSTPROXY_PLACEMENT_PLATFORMS.has(platform);
+  let platformOptions = { format };
+  if (needsPlacement) {
+    const destinationId = String(config.destinationId || '');
+    if (!destinationId) throw new Error('Choose the publishing destination for this account before turning on Auto Post.');
+    const placements = await postproxyProfilePlacements(tenant, profile.id);
+    const personalLinkedIn = platform === 'linkedin' && destinationId === '__personal__';
+    const placementExists = placements.some(p => personalLinkedIn ? p.id === null : String(p.id) === destinationId);
+    if (!placementExists) throw new Error('The saved publishing destination is no longer available. Refresh it in the app.');
+    const param = { facebook:'page_id', linkedin:'organization_id', pinterest:'board_id', telegram:'chat_id', google_business:'location_id' }[platform];
+    if (!personalLinkedIn) platformOptions[param] = destinationId;
+  }
+  const previousPosts = await env.SOCIAL_KV.get('automation:history:' + deviceId + ':' + profile.id, 'json') || [];
+  const historyContext = previousPosts.slice(0, 10).map((item, index) => (index + 1) + '. ' + String(item.caption || '').slice(0, 220)).join('\n');
+  const mediaText = 'Media selected for this scheduled post: ' + mediaItem.name + ' (' + (isVideo ? 'video' : 'image') + ').';
+  const caption = await automationAI(env, profile, config, 'post', mediaText + '\nObjective: ' + (config.goal || 'Share useful, relevant content with the audience.') + (historyContext ? '\nRecent posts from this account (avoid repeating the same hook, angle or wording):\n' + historyContext : ''), platform === 'youtube' ? 700 : 600);
+  const title = caption.split(/[.!?\n]/)[0].trim().slice(0, platform === 'youtube' ? 95 : 100) || 'New update';
+  if (platform === 'youtube') platformOptions.title = title;
+  if (platform === 'pinterest') platformOptions.title = title;
+
+  const buffer = await object.arrayBuffer();
+  const file = new File([buffer], mediaItem.name || ('social-media-' + mediaItem.id), { type: mime });
+  const form = new FormData();
+  form.append('post[body]', caption);
+  form.append('profiles[]', String(profile.id));
+  form.append('profile_group_id', String(tenant.groupId));
+  form.append('media[]', file, file.name);
+  for (const [key, value] of Object.entries(platformOptions)) {
+    if (value !== undefined && value !== null && value !== '') form.append('platforms[' + platform + '][' + key + ']', String(value));
+  }
+  const result = await postproxyFetch(tenant.scopedKey, '/api/posts', { method: 'POST', body: form });
+
+  // Record the exact asset and accepted Postproxy job before removing the
+  // asset from the active queue, so history survives the cleanup step.
+  const postData = result.data || result.post || result;
+  await automationAppendHistory(env, deviceId, profile.id, {
+    id: String(postData.id || postData.post_id || socialRandom(12)),
+    mediaId: String(mediaItem.id), platform, mediaName: mediaItem.name,
+    mediaType: mime, caption, postedAt: new Date().toISOString(),
+    status: String(postData.status || 'queued'),
+    postproxyId: String(postData.id || postData.post_id || '')
+  });
+  const listKey = automationMediaKey(deviceId, profile.id);
+  const current = await env.SOCIAL_KV.get(listKey, 'json') || [];
+  const remaining = current.filter(x => x.id !== mediaItem.id);
+  await env.SOCIAL_KV.put(listKey, JSON.stringify(remaining));
+  // Postproxy already received its multipart copy; now delete the private source.
+  await env.SOCIAL_MEDIA.delete(automationMediaObjectKey(deviceId, profile.id, mediaItem.id));
+  await automationNotify(env, deviceId, profile.id, 'post-' + timezoneSlot, 'Auto post queued', 'Your ' + platform + ' post was accepted by Postproxy. The media item was removed from this account’s active library.');
+  if (!remaining.length) await automationPausePostIfEmpty(env, deviceId, profile.id);
+}
+
+async function automationRunComments(env, deviceId, profile, config, tenant) {
+  const platform = String(profile.platform || '').toLowerCase();
+  const supported = new Set(['facebook','instagram','threads','tiktok','google_business']);
+  if (!supported.has(platform)) return;
+  if (platform === 'facebook' || platform === 'google_business') {
+    try {
+      const profileRes = await postproxyFetch(tenant.scopedKey, '/api/profiles/' + encodeURIComponent(profile.id) + '/comments?per_page=50&page=1');
+      const profileComments = Array.isArray(profileRes.data) ? profileRes.data : [];
+      for (const comment of profileComments.slice(0, 20)) {
+        if (!comment || !comment.id || !(comment.body || comment.text)) continue;
+        if (comment.is_own === true || comment.author_is_profile === true) continue;
+        if (Array.isArray(comment.replies) && comment.replies.length) continue;
+        const dedupe = 'automation:profile-comment:done:' + deviceId + ':' + profile.id + ':' + comment.id;
+        if (await env.SOCIAL_KV.get(dedupe)) continue;
+        const reply = await automationAI(env, profile, config, 'comment',
+          'Author: ' + String(comment.author_name || comment.author_username || 'visitor') + '\nReview or Page recommendation: ' + String(comment.body || comment.text || ''), 300);
+        await postproxyFetch(tenant.scopedKey, '/api/profiles/' + encodeURIComponent(profile.id) + '/comments', {
+          method: 'POST', body: { body: reply, parent_id: String(comment.id) }
+        });
+        await env.SOCIAL_KV.put(dedupe, '1', { expirationTtl: 2592000 });
+        await automationNotify(env, deviceId, profile.id, 'profile-comment-' + comment.id, 'AI replied to a review', 'A response was queued on ' + platform + '.');
+      }
+    } catch (error) {
+      await automationNotify(env, deviceId, profile.id, 'profile-comment-error-' + new Date().toISOString().slice(0, 13), 'Review replies need attention', String(error.message || error).slice(0, 180));
+    }
+  }
+  if (platform === 'google_business') return;
+  const res = await postproxyFetch(tenant.scopedKey, '/api/comments?per_page=50&page=1&profiles=' + encodeURIComponent(profile.id));
+  const comments = Array.isArray(res.data) ? res.data : [];
+  for (const comment of comments.slice(0, 20)) {
+    if (!comment || !comment.id || !comment.post_id || !(comment.body || comment.text)) continue;
+    if (comment.is_own === true || comment.author_is_profile === true) continue;
+    if (Array.isArray(comment.replies) && comment.replies.length) continue;
+    const dedupe = 'automation:comment:done:' + deviceId + ':' + profile.id + ':' + comment.id;
+    if (await env.SOCIAL_KV.get(dedupe)) continue;
+    const text = await automationAI(env, profile, config, 'comment',
+      'Author: ' + String(comment.author_username || comment.author_name || 'visitor') + '\nComment: ' + String(comment.body || comment.text || '') + '\nPost context: ' + String(comment.post_body || comment.post_text || ''), 300);
+    await postproxyFetch(tenant.scopedKey, '/api/posts/' + encodeURIComponent(comment.post_id) + '/comments?profile_id=' + encodeURIComponent(profile.id), {
+      method: 'POST', body: { body: text, parent_id: String(comment.id) }
+    });
+    await env.SOCIAL_KV.put(dedupe, '1', { expirationTtl: 2592000 });
+    await automationNotify(env, deviceId, profile.id, 'comment-' + comment.id, 'AI replied to a comment', 'A reply was queued for a new comment on ' + platform + '.');
+  }
+}
+
+async function automationRunDMs(env, deviceId, profile, config, tenant) {
+  const platform = String(profile.platform || '').toLowerCase();
+  const supported = new Set(['facebook','instagram','whatsapp','telegram','bluesky']);
+  if (!supported.has(platform)) return;
+  const chatRes = await postproxyFetch(tenant.scopedKey, '/api/profiles/' + encodeURIComponent(profile.id) + '/chats?per_page=50&page=1');
+  const chats = Array.isArray(chatRes.data) ? chatRes.data : [];
+  for (const chat of chats.slice(0, 30)) {
+    if (!chat || !chat.id) continue;
+    // Read the same conversation feed used by the app inbox and compare its
+    // newest inbound/outbound activity; this also works when chat summaries
+    // omit last_inbound_at / last_outbound_at.
+    const messagesRes = await postproxyFetch(tenant.scopedKey, '/api/chats/' + encodeURIComponent(chat.id) + '/messages?per_page=30&page=1');
+    const messages = Array.isArray(messagesRes.data) ? messagesRes.data : [];
+    const inboundMessages = messages.filter(m => m && (m.direction === 'inbound' || m.is_inbound === true) && (m.body || m.text));
+    const outboundMessages = messages.filter(m => m && (m.direction === 'outbound' || m.is_outbound === true));
+    inboundMessages.sort((a, b) => (Date.parse(b.created_at || b.sent_at || '1970-01-01T00:00:00Z') || 0) - (Date.parse(a.created_at || a.sent_at || '1970-01-01T00:00:00Z') || 0));
+    outboundMessages.sort((a, b) => (Date.parse(b.created_at || b.sent_at || '1970-01-01T00:00:00Z') || 0) - (Date.parse(a.created_at || a.sent_at || '1970-01-01T00:00:00Z') || 0));
+    const inbound = inboundMessages[0];
+    if (!inbound) continue;
+    const inboundTimestamp = inbound.created_at || inbound.sent_at || chat.last_inbound_at || '';
+    const outboundTimestamp = (outboundMessages[0] && (outboundMessages[0].created_at || outboundMessages[0].sent_at)) || chat.last_outbound_at || '';
+    const inboundAt = inboundTimestamp ? Date.parse(inboundTimestamp) : NaN;
+    const outboundAt = outboundTimestamp ? Date.parse(outboundTimestamp) : 0;
+    if (!Number.isFinite(inboundAt) || (Number.isFinite(outboundAt) && inboundAt <= outboundAt)) continue;
+    if ((platform === 'facebook' || platform === 'instagram' || platform === 'whatsapp') && Date.now() - inboundAt > 24 * 60 * 60 * 1000) {
+      await automationNotify(env, deviceId, profile.id, 'dm-window-' + chat.id + '-' + String(inbound.id || inboundAt), 'Message needs attention', 'A ' + platform + ' conversation is outside the 24-hour free-form reply window. Please review it manually.');
+      continue;
+    }
+    const inboundKey = String(inbound.id || inbound.created_at || inbound.sent_at || inboundAt);
+    const dedupe = 'automation:dm:done:' + deviceId + ':' + profile.id + ':' + chat.id;
+    if ((await env.SOCIAL_KV.get(dedupe)) === inboundKey) continue;
+    const reply = await automationAI(env, profile, config, 'dm',
+      'Conversation participant: ' + String(chat.participant_name || chat.participant_username || 'customer') + '\nLatest inbound message: ' + String(inbound.body || inbound.text || ''), 350);
+    await postproxyFetch(tenant.scopedKey, '/api/chats/' + encodeURIComponent(chat.id) + '/messages', { method: 'POST', body: { body: reply } });
+    await env.SOCIAL_KV.put(dedupe, inboundKey, { expirationTtl: 2592000 });
+    await automationNotify(env, deviceId, profile.id, 'dm-' + chat.id + '-' + inboundKey, 'AI replied to a message', 'A private reply was queued on ' + platform + '.');
+  }
+}
+
+function automationMediaCompatible(platform, item) {
+  const type = String(item && item.type || '').toLowerCase();
+  if (platform === 'youtube') return type.startsWith('video/');
+  if (platform === 'google_business') return type.startsWith('image/');
+  return type.startsWith('image/') || type.startsWith('video/');
+}
+
+function automationTimeInWindow(time, from, until) {
+  const start = String(from || '08:00'), end = String(until || '22:00');
+  if (start === end) return true;
+  return start < end ? time >= start && time < end : time >= start || time < end;
+}
+
+async function runAutomationTick(env) {
+  if (!env.SOCIAL_KV || !env.POSTPROXY_API_KEY || !env.SOCIAL_ENCRYPTION_KEY) return;
+  let cursor;
+  do {
+    const page = await env.SOCIAL_KV.list({ prefix: 'automation:config:', cursor, limit: 100 });
+    for (const key of page.keys || []) {
+      const deviceId = key.name.slice('automation:config:'.length);
+      try {
+        const config = await env.SOCIAL_KV.get(key.name, 'json');
+        if (!config || config.paused || !config.profiles || typeof config.profiles !== 'object') continue;
+        const tenant = await getPostproxyTenant(env, { id: deviceId });
+        if (!tenant || !tenant.scopedKey) continue;
+        const profiles = await postproxyProfiles(tenant);
+        const now = new Date();
+        for (const [profileId, settings] of Object.entries(config.profiles)) {
+          if (!settings || (!settings.autoPost && !settings.autoComments && !settings.autoDM)) continue;
+          const profile = profiles.find(p => String(p.id) === String(profileId) && String(p.status || 'active') !== 'inactive');
+          if (!profile) continue;
+          const timezone = settings.timezone || config.timezone || 'Africa/Lagos';
+          const local = automationLocalParts(now, timezone);
+          const activeDays = Array.isArray(settings.days) && settings.days.includes(local.day);
+          if (settings.autoPost && activeDays && settings.scheduleTime === local.time) {
+            const slot = local.date + '-' + local.time;
+            const lastSlot = await env.SOCIAL_KV.get('automation:last-post:' + deviceId + ':' + profileId);
+            const attemptSlot = await env.SOCIAL_KV.get('automation:last-attempt:' + deviceId + ':' + profileId);
+            if (lastSlot !== slot && attemptSlot !== slot) {
+              await env.SOCIAL_KV.put('automation:last-attempt:' + deviceId + ':' + profileId, slot, { expirationTtl: 172800 });
+              const media = await env.SOCIAL_KV.get(automationMediaKey(deviceId, profileId), 'json') || [];
+              const candidate = media.find(item => automationMediaCompatible(String(profile.platform || '').toLowerCase(), item));
+              if (!candidate) {
+                settings.autoPost = false;
+                config.profiles[profileId] = settings;
+                await env.SOCIAL_KV.put(key.name, JSON.stringify(config));
+                const detail = media.length ? 'No unused media file is compatible with this platform. YouTube needs a video; Google Business Profile needs an image. Your files remain in the library.' : 'This account has no remaining images or videos. Add more media and switch Auto Post on again.';
+                await automationNotify(env, deviceId, profileId, 'empty-library', 'Auto Post paused: no usable media', detail);
+              } else {
+                try {
+                  await automationPublishOne(env, deviceId, profile, settings, tenant, candidate, slot);
+                  await env.SOCIAL_KV.put('automation:last-post:' + deviceId + ':' + profileId, slot, { expirationTtl: 2592000 });
+                } catch (e) {
+                  await automationNotify(env, deviceId, profileId, 'post-error-' + slot, 'Auto Post needs attention', String(e.message || e).slice(0, 220));
+                }
+              }
+            }
+          }
+          const inReplyWindow = activeDays && automationTimeInWindow(local.time, settings.activeFrom, settings.activeUntil);
+          const intervalMinutes = [1,5,10,15,30,60].includes(Number(settings.replyInterval)) ? Number(settings.replyInterval) : 5;
+          if (inReplyWindow && (settings.autoComments || settings.autoDM)) {
+            const checkKey = 'automation:last-inbox-check:' + deviceId + ':' + profileId;
+            const lastCheck = Number(await env.SOCIAL_KV.get(checkKey) || 0);
+            if (Date.now() - lastCheck >= intervalMinutes * 60 * 1000) {
+              await env.SOCIAL_KV.put(checkKey, String(Date.now()), { expirationTtl: 604800 });
+              if (settings.autoComments) {
+                try { await automationRunComments(env, deviceId, profile, settings, tenant); }
+                catch (e) { await automationNotify(env, deviceId, profileId, 'comment-error-' + new Date().toISOString().slice(0, 13), 'Auto Comment needs attention', String(e.message || e).slice(0, 180)); }
+              }
+              if (settings.autoDM) {
+                try { await automationRunDMs(env, deviceId, profile, settings, tenant); }
+                catch (e) { await automationNotify(env, deviceId, profileId, 'dm-error-' + new Date().toISOString().slice(0, 13), 'Auto DM needs attention', String(e.message || e).slice(0, 180)); }
+              }
+            }
+          }
+        }
+      } catch (error) {
+        console.error('[Automation tick]', deviceId, error?.message || error);
+      }
+    }
+    cursor = page.list_complete ? undefined : page.cursor;
+  } while (cursor);
 }
 
 const POSTPROXY_BASE = 'https://api.postproxy.dev';
@@ -964,24 +1463,121 @@ async function getPostproxyTenant(env, device) {
   return encrypted ? await socialDecrypt(env, encrypted) : null;
 }
 
+// Postproxy creates the first profile group automatically when an account is opened.
+// Social Manager AI keeps one isolated Postproxy group per app installation/customer.
+// An existing group is reused only if it is not already assigned to another app device.
+async function postproxyListProfileGroups(token) {
+  const result = await postproxyFetch(token, '/api/profile_groups');
+  if (Array.isArray(result.data)) return result.data;
+  if (result.data && Array.isArray(result.data.data)) return result.data.data;
+  if (Array.isArray(result.profile_groups)) return result.profile_groups;
+  if (Array.isArray(result.groups)) return result.groups;
+  throw new Error('Postproxy returned an unrecognised profile-group list. No group was created. Check that POSTPROXY_API_KEY is the full-account API key for the correct Postproxy environment.');
+}
+
+async function postproxyMappedGroupIds(env) {
+  const mapped = new Set();
+  let cursor;
+  try {
+    do {
+      const options = { prefix: 'postproxy:tenant:', limit: 1000 };
+      if (cursor) options.cursor = cursor;
+      const page = await env.SOCIAL_KV.list(options);
+      for (const item of (page.keys || [])) {
+        const encrypted = await env.SOCIAL_KV.get(item.name, 'json');
+        if (!encrypted) continue;
+        const tenant = await socialDecrypt(env, encrypted);
+        if (tenant && tenant.groupId) mapped.add(String(tenant.groupId));
+      }
+      cursor = page.list_complete ? undefined : page.cursor;
+      if (!page.list_complete && !cursor) {
+        throw new Error('Postproxy tenant mapping pagination did not return a cursor.');
+      }
+    } while (cursor);
+  } catch (error) {
+    console.error('[Postproxy group mapping]', error?.message || error);
+    throw new Error('Social Manager AI could not verify existing customer-to-group assignments. No group was reused or created. Check the SOCIAL_KV binding and retry.');
+  }
+  return mapped;
+}
+
+async function resolvePostproxyGroup(env, device) {
+  const token = env.POSTPROXY_API_KEY;
+  const groups = await postproxyListProfileGroups(token);
+  const wantedId = String(env.POSTPROXY_PROFILE_GROUP_ID || '').trim();
+  const legacyName = 'Social Manager ' + device.id.slice(-8);
+
+  const assignedGroupIds = await postproxyMappedGroupIds(env);
+
+  // Optional legacy setting: it can identify the intended default group for
+  // the first installation that claims it. Once mapped to a device, it is
+  // never reused by another installation, so a global variable cannot merge tenants.
+  if (wantedId && !assignedGroupIds.has(wantedId)) {
+    let explicit = groups.find(g => String(g && g.id || '') === wantedId);
+    if (!explicit) {
+      const found = await postproxyFetch(token, '/api/profile_groups/' + encodeURIComponent(wantedId));
+      explicit = found.data || found.profile_group || found;
+    }
+    if (explicit && explicit.id) return explicit;
+    throw new Error('POSTPROXY_PROFILE_GROUP_ID was set, but Postproxy could not find that profile group.');
+  }
+
+  const unassignedGroups = groups.filter(g => g && g.id && !assignedGroupIds.has(String(g.id)));
+  const legacy = unassignedGroups.find(g => String(g.name || '') === legacyName);
+  if (legacy) return legacy;
+
+  // Claim the one unassigned/default group when it is unambiguous. This makes
+  // the first app installation reuse Postproxy's signup-created group.
+  if (unassignedGroups.length === 1) return unassignedGroups[0];
+  if (unassignedGroups.length > 1) {
+    throw new Error('Several Postproxy groups are not assigned to a Social Manager customer. For safety, the app will not guess or expose another customer’s social accounts. Keep one unassigned group for initial setup, or assign the correct group to this device in the Social Manager tenant records.');
+  }
+
+  // Every existing group is already assigned to an app installation (or no
+  // default group exists). A new customer needs a separate group of their own.
+  try {
+    const created = await postproxyFetch(token, '/api/profile_groups', {
+      method: 'POST',
+      headers: { 'Idempotency-Key': 'social-manager-group-' + device.id },
+      body: { profile_group: { name: legacyName } },
+    });
+    const group = created.id || (created.data && created.data.id) || (created.profile_group && created.profile_group.id)
+      ? (created.data && created.data.id ? created.data : (created.profile_group || created)) : null;
+    if (!group || !group.id) throw new Error('Postproxy did not return the ID of the newly created profile group.');
+    return group;
+  } catch (error) {
+    const message = String(error?.message || error);
+    if (/profile.?group.*limit|group limit reached|maximum.*groups/i.test(message)) {
+      throw new Error('Postproxy has reached the profile-group allowance on the API account used by Social Manager AI. This app creates one isolated group per customer; it cannot safely reuse another customer’s group. Confirm POSTPROXY_API_KEY belongs to the paid Business/SaaS account-wide workspace and that the account has available group capacity.');
+    }
+    if (/no such permission|permission denied|account-wide|scoped/i.test(message)) {
+      throw new Error('Postproxy rejected group creation. POSTPROXY_API_KEY must be a full-account API key, not a profile-group-scoped key.');
+    }
+    throw error;
+  }
+}
 async function ensurePostproxyTenant(env, device) {
   let tenant = await getPostproxyTenant(env, device) || { groupId: null, keyId: null, scopedKey: null };
   if (!tenant.groupId) {
-    const group = await postproxyFetch(env.POSTPROXY_API_KEY, '/api/profile_groups', {
-      method: 'POST',
-      headers: { 'Idempotency-Key': 'social-manager-group-' + device.id },
-      body: { profile_group: { name: 'Social Manager ' + device.id.slice(-8) } },
-    });
-    tenant.groupId = group.id || (group.data && group.data.id) || (group.profile_group && group.profile_group.id);
-    if (!tenant.groupId) throw new Error('Postproxy created a customer group but did not return its ID.');
+    const group = await resolvePostproxyGroup(env, device);
+    tenant.groupId = String(group.id);
     await savePostproxyTenant(env, device, tenant);
   }
   if (!tenant.scopedKey) {
-    const key = await postproxyFetch(env.POSTPROXY_API_KEY, '/api/api_keys', {
-      method: 'POST',
-      headers: { 'Idempotency-Key': 'social-manager-key-' + device.id },
-      body: { name: 'Social Manager ' + device.id.slice(-8), profile_group_id: tenant.groupId },
-    });
+    let key;
+    try {
+      key = await postproxyFetch(env.POSTPROXY_API_KEY, '/api/api_keys', {
+        method: 'POST',
+        headers: { 'Idempotency-Key': 'social-manager-key-' + device.id },
+        body: { name: 'Social Manager ' + device.id.slice(-8), profile_group_id: tenant.groupId },
+      });
+    } catch (error) {
+      const message = String(error?.message || error);
+      if (/no such permission|permission denied|scoped api key/i.test(message)) {
+        throw new Error('POSTPROXY_API_KEY must be a full-account API key. A profile-group-scoped key cannot create the customer-scoped API key required by Social Manager AI.');
+      }
+      throw error;
+    }
     tenant.keyId = key.id || (key.data && key.data.id) || null;
     tenant.scopedKey = key.token || (key.data && key.data.token) || null;
     if (!tenant.scopedKey) throw new Error('Postproxy did not return the customer-scoped API key.');
