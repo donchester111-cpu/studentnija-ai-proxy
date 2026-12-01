@@ -12,8 +12,14 @@ compatibility_flags = ["nodejs_compat"]
 # --------------------------------------------
 # AI Binding (for image generation)
 # --------------------------------------------
+# ...
 [ai]
 binding = "AI"
+
+[[kv_namespaces]]
+binding = "SOCIAL_KV"
+id = "7e62f40e191e48d0a432f1183d14e30b"
+# ...
 # --------------------------------------------
 # Environment Variables (set as secrets via wrangler secret put)
 # --------------------------------------------
