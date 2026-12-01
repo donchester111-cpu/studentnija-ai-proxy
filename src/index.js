@@ -1,5 +1,5 @@
 // ============================================================
-// StudentNija AI Proxy v19.3 – Cloudflare PBKDF2 Registration Fix + Customer-Scoped Postproxy
+// StudentNija AI Proxy v19.4 – Postproxy Tenant Encryption Recovery + PBKDF2 Fix
 // v19 adds in-app registration/login, account-level customer IDs, legacy-device migration and clearer KV/Postproxy diagnostics.
 // Existing HTML/CSS/UI JavaScript remain together in Html/index.html; this file is the Cloudflare Worker.
 // ============================================================
@@ -892,7 +892,8 @@ function errorResponse(message, status = 500) {
 // OAuth code is exchanged here; provider secrets and tokens never
 // enter the DroidScript source or WebView.
 // Required binding: SOCIAL_KV (Cloudflare KV)
-// Required secret: SOCIAL_ENCRYPTION_KEY (random secret, 32+ chars)
+// Required secret: SOCIAL_ENCRYPTION_KEY (original secret; do not rotate without migration)
+// Optional secret: SOCIAL_ENCRYPTION_KEY_PREVIOUS (previous value, for key rotation recovery)
 // ============================================================
 
 const SOCIAL_META_VERSION_DEFAULT = 'v25.0';
@@ -1470,9 +1471,44 @@ async function savePostproxyTenant(env, device, tenant) {
   }
 }
 
+async function postproxyGroupsOwnedByUser(env, userId) {
+  const owned = [];
+  let cursor;
+  do {
+    const page = await env.SOCIAL_KV.list({ prefix: 'postproxy:group-owner:', limit: 1000, ...(cursor ? { cursor } : {}) });
+    for (const item of (page.keys || [])) {
+      const groupId = String(item.name.slice('postproxy:group-owner:'.length));
+      if (!groupId) continue;
+      const owner = await env.SOCIAL_KV.get(item.name, 'json');
+      if (owner && String(owner.userId || '') === String(userId)) owned.push(groupId);
+    }
+    cursor = page.list_complete ? undefined : page.cursor;
+    if (!page.list_complete && !cursor) throw new Error('KV returned an incomplete group-owner page without a cursor.');
+  } while (cursor);
+  return [...new Set(owned)];
+}
+
 async function getPostproxyTenant(env, device) {
-  const encrypted = await env.SOCIAL_KV.get('postproxy:tenant:' + device.id, 'json');
-  return encrypted ? await socialDecrypt(env, encrypted) : null;
+  const mappingKey = 'postproxy:tenant:' + device.id;
+  const encrypted = await env.SOCIAL_KV.get(mappingKey, 'json');
+  if (!encrypted) return null;
+  try {
+    return await socialDecrypt(env, encrypted);
+  } catch (decryptError) {
+    // Older builds persisted a separate, non-secret group-owner index. It can
+    // recover the group assignment without decrypting the lost scoped API key.
+    // The scoped key is re-created for that SAME group below; no other group's
+    // profiles are exposed and no new profile group is allocated.
+    const ownedGroups = await postproxyGroupsOwnedByUser(env, device.id);
+    if (ownedGroups.length === 1) {
+      console.warn('[Postproxy tenant recovery] Mapping decryption failed; recovering owned group from its verified owner index.');
+      return { groupId: ownedGroups[0], keyId: null, scopedKey: null, recoveredFromOwnerIndex: true };
+    }
+    if (ownedGroups.length > 1) {
+      throw new Error('The saved Postproxy mapping cannot be decrypted and this customer owns more than one group. Restore the previous SOCIAL_ENCRYPTION_KEY before reconnecting; no group was changed.');
+    }
+    throw new Error('The saved Postproxy mapping cannot be decrypted and no matching group-owner index exists. Restore the exact previous SOCIAL_ENCRYPTION_KEY or set it as SOCIAL_ENCRYPTION_KEY_PREVIOUS. Do not delete SOCIAL_KV. Original cause: ' + String(decryptError?.message || decryptError).slice(0, 140));
+  }
 }
 
 // Postproxy creates the first profile group automatically when an account is opened.
@@ -1507,8 +1543,10 @@ async function postproxyMappedGroupIds(env) {
       if (!page.list_complete && !ownerCursor) throw new Error('KV returned an incomplete group-owner page without a cursor.');
     } while (ownerCursor);
 
-    // Read older tenant records too, so customers created before this version
-    // remain protected and their groups are never accidentally reallocated.
+    // Migrate legacy tenant records where possible. If a record cannot be
+    // decrypted but has an explicit group-owner index, that group is already
+    // reserved above and is safe. If no owner index exists, fail closed rather
+    // than risk reallocating a group whose customer cannot be identified.
     let tenantCursor;
     do {
       const page = await env.SOCIAL_KV.list({ prefix: 'postproxy:tenant:', limit: 1000, ...(tenantCursor ? { cursor: tenantCursor } : {}) });
@@ -1520,10 +1558,11 @@ async function postproxyMappedGroupIds(env) {
           try {
             tenant = await socialDecrypt(env, saved);
           } catch (decryptError) {
-            throw new Error('Could not decrypt saved mapping ' + item.name + '. SOCIAL_ENCRYPTION_KEY may have changed since it was saved.');
+            const ownerGroups = await postproxyGroupsOwnedByUser(env, item.name.slice('postproxy:tenant:'.length));
+            if (ownerGroups.length > 0) continue; // Already reserved by the owner index.
+            throw new Error('Could not decrypt legacy mapping ' + item.name + ' and it has no owner index. Restore the previous SOCIAL_ENCRYPTION_KEY or configure SOCIAL_ENCRYPTION_KEY_PREVIOUS.');
           }
         } else if (saved && typeof saved === 'object' && saved.groupId) {
-          // Compatibility with any older plaintext tenant records.
           tenant = saved;
         } else {
           throw new Error('Saved mapping ' + item.name + ' has an unsupported format. No group was reallocated.');
@@ -1630,6 +1669,7 @@ async function ensurePostproxyTenant(env, device) {
     tenant.keyId = key.id || (key.data && key.data.id) || null;
     tenant.scopedKey = key.token || (key.data && key.data.token) || null;
     if (!tenant.scopedKey) throw new Error('Postproxy did not return the customer-scoped API key.');
+    delete tenant.recoveredFromOwnerIndex;
     await savePostproxyTenant(env, device, tenant);
   }
   return tenant;
@@ -2754,12 +2794,28 @@ async function socialEncrypt(env, value) {
   return { v:1, iv:await socialBase64Url(iv), data:await socialBase64Url(cipher) };
 }
 
-async function socialDecrypt(env, encrypted) {
-  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(String(env.SOCIAL_ENCRYPTION_KEY)));
+async function socialDecryptWithSecret(secret, encrypted) {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(String(secret)));
   const key = await crypto.subtle.importKey('raw', digest, {name:'AES-GCM'}, false, ['decrypt']);
   const decode = s => Uint8Array.from(atob(String(s).replace(/-/g,'+').replace(/_/g,'/') + '='.repeat((4-String(s).length%4)%4)), c=>c.charCodeAt(0));
   const plain = await crypto.subtle.decrypt({name:'AES-GCM',iv:decode(encrypted.iv)}, key, decode(encrypted.data));
   return JSON.parse(new TextDecoder().decode(plain));
+}
+
+async function socialDecrypt(env, encrypted) {
+  try {
+    return await socialDecryptWithSecret(env.SOCIAL_ENCRYPTION_KEY, encrypted);
+  } catch (currentError) {
+    const previous = String(env.SOCIAL_ENCRYPTION_KEY_PREVIOUS || '');
+    if (previous && previous !== String(env.SOCIAL_ENCRYPTION_KEY || '')) {
+      try {
+        return await socialDecryptWithSecret(previous, encrypted);
+      } catch (previousError) {
+        throw new Error('Decryption failed with both SOCIAL_ENCRYPTION_KEY and SOCIAL_ENCRYPTION_KEY_PREVIOUS. Restore the exact original encryption secret.');
+      }
+    }
+    throw currentError;
+  }
 }
 
 function socialCallbackPage(success, message) {
