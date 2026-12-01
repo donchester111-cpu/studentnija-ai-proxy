@@ -1,5 +1,5 @@
 // ============================================================
-// StudentNija AI Proxy v19.1 – In-App Customer Accounts + Customer-Scoped Postproxy
+// StudentNija AI Proxy v19.2 – Registration Error Handling + Customer-Scoped Postproxy
 // v19 adds in-app registration/login, account-level customer IDs, legacy-device migration and clearer KV/Postproxy diagnostics.
 // Existing HTML/CSS/UI JavaScript remain together in Html/index.html; this file is the Cloudflare Worker.
 // ============================================================
@@ -103,7 +103,7 @@ export default {
       return jsonResponse({
         success: true,
         service: 'StudentNija AI Proxy',
-        version: '19.1-in-app-customer-auth-postproxy-diagnostics',
+        version: '19.2-registration-error-handling',
         status: 'online',
         timestamp: new Date().toISOString(),
         capabilities: {
@@ -2318,37 +2318,70 @@ async function migrateLegacyInstallationData(env, request, user) {
 async function handleSocialAuthRoutes(request, env, url) {
   const path = url.pathname;
   if (path === '/social/auth/register' && request.method === 'POST') {
-    let body;
-    try { body = await request.json(); } catch { return errorResponse('Enter valid account details.', 400); }
-    const displayName = String(body.displayName || body.name || '').trim().replace(/\s+/g, ' ').slice(0, 60);
-    const email = String(body.email || '').trim().toLowerCase();
-    const password = String(body.password || '');
-    if (displayName.length < 2) return errorResponse('Enter your name (at least 2 characters).', 400);
-    if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return errorResponse('Enter a valid email address.', 400);
-    if (password.length < 10 || password.length > 128) return errorResponse('Use a password between 10 and 128 characters.', 400);
-    const emailHash = await socialSha256(email);
-    const emailKey = 'social:user-email:' + emailHash;
-    const existingId = await env.SOCIAL_KV.get(emailKey);
-    if (existingId) return errorResponse('An account already exists for this email. Sign in instead.', 409);
+    let stage = 'reading account details';
+    try {
+      if (!env.SOCIAL_KV || typeof env.SOCIAL_KV.get !== 'function' || typeof env.SOCIAL_KV.put !== 'function') {
+        return errorResponse('Account storage is unavailable. Check the SOCIAL_KV binding on the Worker.', 503);
+      }
+      let body;
+      try { body = await request.json(); }
+      catch { return errorResponse('Enter valid account details.', 400); }
 
-    const userId = 'usr_' + socialRandom(32);
-    const salt = socialRandom(32);
-    const passwordHash = await socialPasswordHash(password, salt);
-    const user = {
-      id: userId,
-      email,
-      displayName,
-      passwordSalt: salt,
-      passwordHash,
-      passwordIterations: SOCIAL_PASSWORD_ITERATIONS,
-      status: 'active',
-      createdAt: new Date().toISOString(),
-    };
-    await env.SOCIAL_KV.put('social:user:' + userId, JSON.stringify(user));
-    await env.SOCIAL_KV.put(emailKey, userId);
-    await migrateLegacyInstallationData(env, request, user);
-    const session = await createSocialSession(env, user);
-    return jsonResponse({ success: true, user: socialUserPublic(user), ...session });
+      stage = 'validating account details';
+      const displayName = String(body.displayName || body.name || '').trim().replace(/\s+/g, ' ').slice(0, 60);
+      const email = String(body.email || '').trim().toLowerCase();
+      const password = String(body.password || '');
+      if (displayName.length < 2) return errorResponse('Enter your name (at least 2 characters).', 400);
+      if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return errorResponse('Enter a valid email address.', 400);
+      if (password.length < 10 || password.length > 128) return errorResponse('Use a password between 10 and 128 characters.', 400);
+
+      stage = 'checking whether the email is already registered';
+      const emailHash = await socialSha256(email);
+      const emailKey = 'social:user-email:' + emailHash;
+      const existingId = await env.SOCIAL_KV.get(emailKey);
+      if (existingId) return errorResponse('An account already exists for this email. Sign in instead.', 409);
+
+      stage = 'creating the secure password hash';
+      const userId = 'usr_' + socialRandom(32);
+      const salt = socialRandom(32);
+      const passwordHash = await socialPasswordHash(password, salt);
+      const user = {
+        id: userId,
+        email,
+        displayName,
+        passwordSalt: salt,
+        passwordHash,
+        passwordIterations: SOCIAL_PASSWORD_ITERATIONS,
+        status: 'active',
+        createdAt: new Date().toISOString(),
+      };
+
+      stage = 'saving the customer account';
+      await env.SOCIAL_KV.put('social:user:' + userId, JSON.stringify(user));
+      await env.SOCIAL_KV.put(emailKey, userId);
+
+      // Legacy migration is deliberately non-blocking: an old device record
+      // must never prevent a new customer from creating an account.
+      stage = 'migrating existing device data';
+      await migrateLegacyInstallationData(env, request, user);
+
+      stage = 'creating the sign-in session';
+      let session;
+      try {
+        session = await createSocialSession(env, user);
+      } catch (sessionError) {
+        console.error('[Social account registration] Account saved but session creation failed:', String(sessionError?.message || sessionError).slice(0, 240));
+        return errorResponse('Your account was created, but the sign-in session could not be saved. Please switch to Sign in and use the same email and password.', 503);
+      }
+      return jsonResponse({ success: true, user: socialUserPublic(user), ...session }, 201);
+    } catch (error) {
+      const detail = String(error && error.message || error || 'Unknown error')
+        .replace(/(Bearer\s+)[A-Za-z0-9._~-]+/gi, '$1[redacted]')
+        .replace(/(api[_-]?key|secret|password)\s*[:=]\s*[^\s,;]+/gi, '$1=[redacted]')
+        .slice(0, 220);
+      console.error('[Social account registration] Failed while ' + stage + ': ' + detail);
+      return errorResponse('Account creation failed while ' + stage + '. ' + detail, 500);
+    }
   }
 
   if (path === '/social/auth/login' && request.method === 'POST') {
