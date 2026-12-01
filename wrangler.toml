@@ -14,11 +14,6 @@ compatibility_flags = ["nodejs_compat"]
 # --------------------------------------------
 [ai]
 binding = "AI"
-
-
-[kv_namespaces]
-    binding = "SOCIAL_KV"
-    id = "67bdcd9408f54d6b8ba3f3deed810fe5"
 # --------------------------------------------
 # Environment Variables (set as secrets via wrangler secret put)
 # --------------------------------------------
